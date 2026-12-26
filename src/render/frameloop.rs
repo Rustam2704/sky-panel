@@ -128,6 +128,8 @@ pub fn until_next_period(since_epoch: Duration, period_ms: u32) -> Duration {
 
 /// What the timers call.
 pub trait Ticks {
+    /// A menu bar is in transition or its time to hide came: draw it, then give the next time.
+    fn menu_frame(&mut self) -> Option<Instant> { None }
     /// One 60 ms step of the fire.
     fn fire_tick(&mut self);
     /// A wall second.
@@ -158,6 +160,10 @@ pub struct Timers<D: 'static> {
     items: Option<(u32, RegistrationToken)>,
     gpu: Option<RegistrationToken>,
     proc_: Option<RegistrationToken>,
+    /// the one-shot source of the menus' scroll bars: there only while a bar is in a transition or waits for its time to hide
+    frame: Option<RegistrationToken>,
+    /// that source is in its callback: what the callback returns arms it, `frame_at` leaves it alone
+    frame_firing: bool,
 }
 
 /// One load's timer is there exactly while its reading is seen.
@@ -184,7 +190,26 @@ fn sync_load<D: 'static>(handle: &LoopHandle<'static, D>, timer: &mut Option<Reg
 
 impl<D: Ticks + 'static> Timers<D> {
     pub fn new(handle: LoopHandle<'static, D>) -> Timers<D> {
-        Timers { handle, fire: None, clock: None, items: None, gpu: None, proc_: None }
+        Timers { handle, fire: None, clock: None, items: None, gpu: None, proc_: None, frame: None, frame_firing: false }
+    }
+
+    /// The next time [`Ticks::menu_frame`] is called (`None`: no bar moves and none waits to hide, so there is no source).
+    pub fn frame_at(&mut self, at: Option<Instant>) -> Result<(), String> {
+        if self.frame_firing { return Ok(()); }
+        if let Some(token) = self.frame.take() { self.handle.remove(token); }
+        if let Some(at) = at {
+            let token = self.handle.insert_source(Timer::from_deadline(at), |_, _, data: &mut D| {
+                match data.menu_frame() { Some(next) => TimeoutAction::ToInstant(next), None => TimeoutAction::Drop }
+            }).map_err(|e| format!("menu frame timer: {e}"))?;
+            self.frame = Some(token);
+        }
+        Ok(())
+    }
+    /// [`Ticks::menu_frame`] begins (`firing`) or has ended; `kept`: it named a next time, so the source lives on. A source that
+    /// drops itself is forgotten here: its token must not be removed again.
+    pub fn frame_firing(&mut self, firing: bool, kept: bool) {
+        self.frame_firing = firing;
+        if !firing && !kept { self.frame = None; }
     }
 
     /// Make the registered timers equal to what is wanted.

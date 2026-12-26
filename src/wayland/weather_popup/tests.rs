@@ -495,9 +495,9 @@ fn gallery() {
     };
     let mut shot = |menu: &mut WeatherMenu, screen: i32, scroll: f64, name: &str| {
         let (width, content) = menu.size(&mut ui);
-        let mut view = MenuView::new(limit(Some(screen)), width, content);
-        if scroll != 0.0 { view.input(menu, Ev::Wheel { steps: -scroll, pos: (200.0, 60.0) }); menu.hover = None; }
-        gallery::save(view.picture(menu, &mut ui, gallery::DPR), "weather", name);
+        let mut view = MenuView::new(limit(Some(screen)), width, content, std::time::Instant::now());
+        if scroll != 0.0 { view.input(menu, Ev::Wheel { steps: -scroll, pos: (200.0, 60.0) }, false, std::time::Instant::now()); menu.hover = None; }
+        gallery::save(view.picture(menu, &mut ui, gallery::DPR, std::time::Instant::now()), "weather", name);
     };
     let weathers = [("day-clear", 0, "2026-12-23T12:15", true, 21.0), ("day-partly", 2, "2026-12-23T11:15", true, 9.0), ("day-fog", 45, "2026-12-23T11:15", true, 2.0),
         ("day-snow", 73, "2026-12-23T12:15", true, -14.0), ("day-rain", 63, "2026-12-23T13:15", true, 6.0), ("dusk-clear", 0, "2026-12-23T16:00", false, 0.0),

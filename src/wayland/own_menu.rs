@@ -296,6 +296,7 @@ impl App {
         }
     }
     pub(crate) fn own_menu_paint(&mut self) {
+        let now = std::time::Instant::now();
         // A body's action or a worker result may switch the weather page.
         self.sync_text_input();
         let Some((kind, dpr)) = self.own_menus.open.as_ref().map(|o| (o.0, o.1.dpr)) else { return };
@@ -308,6 +309,8 @@ impl App {
             view.set_size(width, content);
             Some((width, view.height()))
         } else { None };
+        // every paint takes the bar to the present: a scroll made by a key or by a new size shows it, a hide time that came starts the fade
+        view.frame(now);
         let view = *view;
         self.own_menus.view = Some(view);
         if let Some(size) = wanted && self.own_menus.open.as_ref().is_some_and(|o| o.1.size() != size) {
@@ -316,9 +319,16 @@ impl App {
             if !self.own_menus.open.as_mut().is_some_and(|o| o.1.resize(&mut env, size)) { self.close_own_menu(); }
             return;
         }
-        let Some(pm) = view.picture(self.own_menus.body(kind), ui, dpr) else { return };
+        let Some(pm) = view.picture(self.own_menus.body(kind), ui, dpr, now) else { return };
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.present(&mut env, &pm); }
+        self.sync_menu_frame(now);
+    }
+    /// The earliest time an open menu's scroll bar wants to be drawn again (a fade or a swell runs, or its time to hide comes).
+    pub(crate) fn menu_frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let own = self.own_menus.open.as_ref().and(self.own_menus.view.as_ref()).and_then(|v| v.due(now));
+        let wifi = self.wifi_popup.is_open().then(|| self.wifi_popup.due(now)).flatten();
+        [own, wifi].into_iter().flatten().min()
     }
     pub(crate) fn own_menu_audio_state(&mut self) {
         if self.own_menus.audio.set_state(self.inputs.live.audio_style(), self.inputs.live.audio_state())
@@ -377,10 +387,10 @@ impl App {
             }
         }
     }
-    pub(crate) fn own_menu_input(&mut self, ev: Ev) {
+    pub(crate) fn own_menu_input(&mut self, ev: Ev, finger: bool, now: std::time::Instant) {
         let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else { return };
         let Some(mut view) = self.own_menus.view else { return };
-        let (changed, after) = view.input(self.own_menus.body(kind), ev);
+        let (changed, after) = view.input(self.own_menus.body(kind), ev, finger, now);
         self.own_menus.view = Some(view);
         self.own_menu_after(changed, after);
     }
@@ -440,7 +450,7 @@ impl App {
         // the size is measured with the menus' `Ui`; without it there is no picture either, and the body is told it did not open
         let Some(ui) = self.surfaces.menu_mut().1 else { body.closed(); return };
         let (width, content) = body.size(ui);
-        let view = MenuView::new(limit, width, content);
+        let view = MenuView::new(limit, width, content, std::time::Instant::now());
         let size = (width, view.height());
         self.take_keyboard(at);
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
@@ -487,6 +497,7 @@ impl App {
         self.panel_menu(None);
         self.drop_keyboard(id);
         if kind == MenuKind::Time { self.sync_timers(); }
+        self.sync_menu_frame(std::time::Instant::now());
     }
 }
 

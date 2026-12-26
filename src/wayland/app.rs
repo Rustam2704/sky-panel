@@ -654,8 +654,9 @@ impl App {
 
     /// Step 1.5: one input event of `src` over the surface `surface` (a panel's, else ignored).
     pub(crate) fn deliver(&mut self, surface: &wl_surface::WlSurface, src: Source, ev: Ev) {
-        if self.wifi_popup.surface() == Some(surface) { self.wifi_input(ev); return; }
-        if self.own_menus.surface() == Some(surface) { self.own_menu_input(ev); return; }
+        let now = std::time::Instant::now();
+        if self.wifi_popup.surface() == Some(surface) { self.wifi_input(ev, src == Source::Touch, now); return; }
+        if self.own_menus.surface() == Some(surface) { self.own_menu_input(ev, src == Source::Touch, now); return; }
         // step 4.1: the popups of the hidden tray area are surfaces of their own
         if self.tray_owns(surface) {
             self.tray_input(surface, src, ev);
@@ -1078,7 +1079,25 @@ impl Dispatch2<wl_callback::WlCallback, App> for FrameData {
     }
 }
 
+impl App {
+    pub(crate) fn sync_menu_frame(&mut self, now: std::time::Instant) {
+        let due = self.menu_frame_due(now);
+        if let Some(timers) = self.timers.as_mut() && let Err(e) = timers.frame_at(due) {
+            log::error("timer-failed", &[("error", &e)]);
+        }
+    }
+}
+
 impl Ticks for App {
+    fn menu_frame(&mut self) -> Option<std::time::Instant> {
+        // a paint arms the frame source; while that source itself fires, what this returns arms it
+        if let Some(timers) = self.timers.as_mut() { timers.frame_firing(true, true); }
+        self.own_menu_paint();
+        if self.wifi_popup.is_open() { self.wifi_paint(); }
+        let due = self.menu_frame_due(std::time::Instant::now());
+        if let Some(timers) = self.timers.as_mut() { timers.frame_firing(false, due.is_some()); }
+        due
+    }
     fn fire_tick(&mut self) {
         self.each_panel(|p, env| p.fire_tick(env));
     }

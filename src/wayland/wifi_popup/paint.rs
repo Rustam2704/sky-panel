@@ -215,8 +215,8 @@ pub(super) fn marked<'a>(text: &'a str, word: &str) -> [&'a str; 3] {
     }
 }
 
-/// `bar_hot`: the slider of the list's bar is under the pointer or held.
-pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, bar_hot: bool, dpr: f64) -> Option<Pixmap> {
+/// `bar_hot`: the slider of the list's bar is under the pointer.
+pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, bar_look: (&super::super::scrollbar::Shown, bool, bool), now: std::time::Instant, dpr: f64) -> Option<Pixmap> {
     let height = f64::from(scene.height);
     let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (height * dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
@@ -242,7 +242,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, bar_hot: bool, dp
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         if let Some(bar) = scene.bar(scene.scroll) {
-            bar.paint(&mut pm, bar_hot, dpr);
+            bar_look.0.paint(&mut pm, &bar, bar_look.1, bar_look.2, now, dpr);
         }
     }
     Some(pm)

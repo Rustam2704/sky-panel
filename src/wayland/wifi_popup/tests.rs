@@ -87,9 +87,9 @@ fn the_bar_of_the_network_list_is_dragged_and_pressed_without_activating_a_row()
     menu.shown = menu.scene();
     let (list, most) = (menu.shown.list, menu.shown.max_scroll());
     let bar = menu.shown.bar(0.0).expect("a long list has a bar");
-    let slider = bar.slider();
-    assert_eq!((slider.0, slider.2), (f64::from(WIDTH) - 11.0, 8.0), "8 px wide, 3 px from the window's edge");
-    assert!(slider.3 >= 32.0);
+    let slider = bar.thumb(false);
+    assert_eq!((slider.0, slider.2), (f64::from(WIDTH) - 11.0, 11.0), "thin pointer strip");
+    assert!(slider.3 >= 40.0);
     let press = |down, pos| Ev::Button { button: Button::Left, down, pos };
     // the slider is taken in its middle and pulled to the end of the lane and past it
     let held = (slider.0 + 4.0, slider.1 + slider.3 / 2.0);
@@ -101,12 +101,26 @@ fn the_bar_of_the_network_list_is_dragged_and_pressed_without_activating_a_row()
     assert_eq!(menu.scroll, most);
     menu.input(press(false, (held.0 - 100.0, list.1 + list.3 + 50.0)));
     assert!(!menu.dragging() && !menu.bar_hot && menu.expanded.is_none(), "the release is no click on a row");
-    // a press on the lane above the slider brings the slider's middle there
+    // A press on the lane above the slider scrolls a page.
     menu.shown = menu.scene();
-    menu.input(press(true, (slider.0 + 4.0, list.1 + 4.0)));
-    assert_eq!(menu.scroll, 0.0);
-    menu.input(press(false, (slider.0 + 4.0, list.1 + 4.0)));
+    menu.input(press(true, (slider.0 + 4.0, list.1 + 12.0)));
+    assert_eq!(menu.scroll, (most - list.3).max(0.0));
+    menu.input(press(false, (slider.0 + 4.0, list.1 + 12.0)));
     assert!(menu.expanded.is_none());
+}
+
+#[test]
+fn the_list_bar_starts_hidden_and_a_wheel_shows_it() {
+    let mut menu = WifiPopup::default();
+    let now = std::time::Instant::now();
+    menu.snapshot = on((0..14).map(|i| row(&format!("Network {i}"))).collect());
+    menu.order = menu.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    menu.shown = menu.scene();
+    menu.bar_shown = Shown::new(now);
+    assert_eq!(menu.bar_shown.opacity(now), 0.0);
+    let list = menu.shown.list;
+    menu.pointer(Ev::Wheel { steps: -1.0, pos: (list.0 + 20.0, list.1 + 20.0) }, false, now);
+    assert!(menu.bar_shown.opacity(now + Duration::from_millis(100)) > 0.0);
 }
 
 #[test]
@@ -524,7 +538,7 @@ fn bt_receive_picture() {
     let scene = bt_scene(&BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) }, &Edit::default());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/btrow/bt-receive.png");
     std::fs::create_dir_all(path.parent().unwrap()).expect("picture directory");
-    paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(&path).expect("save picture");
+    paint::render(&mut ui, &scene, None, (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), 1.4).expect("picture").save_png(&path).expect("save picture");
 }
 
 #[test]
@@ -637,7 +651,7 @@ fn pictures() {
             if let Some((_, bottom)) = expanded.as_ref().and_then(|e| scene.row_span(e.key())) {
                 scene.scroll = (bottom - scene.list.3).max(0.0);
             }
-            let pm = paint::render(&mut ui, &scene, hover.as_ref(), false, dpr).expect("picture");
+            let pm = paint::render(&mut ui, &scene, hover.as_ref(), (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), dpr).expect("picture");
             pm.save_png(root.join(format!("{name}@{dpr}.png"))).expect("save png");
         }
     }
@@ -653,17 +667,17 @@ fn pictures() {
             ("bluetooth-no-service", BtSnapshot::default(), Edit::default()),
         ];
         for (name, snapshot, pin) in &cases {
-            paint::render(&mut ui, &bt_scene(snapshot, pin), None, false, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+            paint::render(&mut ui, &bt_scene(snapshot, pin), None, (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
         }
         if let Ok(bus) = SystemBluez::connect() && let Ok(mut data) = bus.read() {
             crate::data::bluetooth_menu::sort_devices(&mut data.devices);
             let live = BtSnapshot { available: data.available, adapter: data.adapter.is_some(), powered: data.powered, devices: data.devices, ..BtSnapshot::default() };
-            paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, false, 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");
+            paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");
         }
     }
     let live = SystemNmBus::read_once().unwrap_or_else(|error| WifiSnapshot { error: Some(error), ..on(Vec::new()) });
     let scene = scene_of(&WifiSnapshot { airplane: Some(false), ..live }, None, &Edit::default());
-    paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
+    paint::render(&mut ui, &scene, None, (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
 }
 
 fn connected_home(key: crate::data::wifi_menu::SavedKey) -> WifiRow {
@@ -716,7 +730,7 @@ fn key_line_picture() {
         guest.security = SecurityType::Open;
         let expanded = Expanded::Active(home.key.clone());
         let scene = scene_of(&on(vec![home, guest, row("Office")]), Some(&expanded), &Edit::default());
-        paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+        paint::render(&mut ui, &scene, None, (&crate::wayland::scrollbar::Shown::new(std::time::Instant::now()), false, false), std::time::Instant::now(), 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
 }
 
@@ -852,7 +866,7 @@ fn the_key_line_stays_when_its_network_vanishes() {
 fn menu_on(screen: i32, snapshot: WifiSnapshot) -> WifiPopup {
     let limit = menu_view::limit(Some(screen));
     let order = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-    let mut menu = WifiPopup { snapshot, order, limit, view: MenuView::new(limit, WIDTH, 0), ..WifiPopup::default() };
+    let mut menu = WifiPopup { snapshot, order, limit, view: MenuView::new(limit, WIDTH, 0, std::time::Instant::now()), ..WifiPopup::default() };
     menu.lay();
     menu
 }
@@ -900,16 +914,16 @@ fn on_a_low_screen_the_page_scrolls_and_not_the_list() {
     assert_eq!((menu.view.height(), menu.shown.max_scroll()), (195, 0.0));
     let at = (200.0, 150.0);
     let first = menu.shown.hit(at);
-    assert!(menu.pointer(Ev::Wheel { steps: -1.0, pos: at }).0);
+    assert!(menu.pointer(Ev::Wheel { steps: -1.0, pos: at }, false, std::time::Instant::now()).0);
     assert!(menu.hover.is_some() && menu.hover != first, "another network is under the pointer");
-    menu.pointer(Ev::Wheel { steps: -99.0, pos: at });
+    menu.pointer(Ev::Wheel { steps: -99.0, pos: at }, false, std::time::Instant::now());
     let buttons = (30.0, 195.0 - 16.0 - 20.0);
-    menu.pointer(Ev::Motion(buttons));
+    menu.pointer(Ev::Motion(buttons), false, std::time::Instant::now());
     assert_eq!(menu.hover, Some(Hit::Airplane), "the page's foot stands at the window's");
     menu.expand(Expanded::Password(menu.order[2].clone()));
     menu.lay();
     let line = menu.focus_rect().expect("the key line");
-    menu.pointer(Ev::Motion((200.0, 16.0 + 10.0)));
+    menu.pointer(Ev::Motion((200.0, 16.0 + 10.0)), false, std::time::Instant::now());
     assert_eq!(menu.hover, Some(Hit::Row(menu.order[2].clone())), "the line {line:?} is at the window's top");
     // one network fits under the limit whole
     assert_eq!(menu_on(489, on(many(1))).shown.height, 62 + 36 + 70);
@@ -932,7 +946,7 @@ fn airplane_and_the_hotspot_are_two_buttons_whose_words_are_hints() {
     let words = |menu: &WifiPopup| menu.shown.fixed.iter().find_map(|i| match &i.draw { Draw::Label { text, .. } | Draw::Warning { text, .. } => Some((text.clone(), i.rect)), _ => None });
     assert_eq!(words(&menu), None, "nothing is said until it is asked");
     let height = menu.shown.height;
-    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)));
+    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)), false, std::time::Instant::now());
     menu.lay();
     let (text, at) = words(&menu).expect("what the hotspot costs");
     assert_eq!((text.as_str(), at.1, at.3), ("Turning it on drops the current Wi-Fi", spot.1, spot.3));
@@ -940,11 +954,11 @@ fn airplane_and_the_hotspot_are_two_buttons_whose_words_are_hints() {
     assert_eq!(menu.shown.height, height);
     let hint = MenuBody::hint(&menu).expect("hint");
     assert_eq!((hint.title.as_str(), hint.note.as_str()), ("Hotspot", "off · click to turn on"));
-    menu.pointer(Ev::Leave);
+    menu.pointer(Ev::Leave, false, std::time::Instant::now());
     menu.snapshot.hotspot = hotspot(true);
     menu.lay();
     assert_eq!(words(&menu).map(|w| w.0).as_deref(), Some("Disconnects Wi-Fi while on"), "while it is on, without the pointer");
-    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)));
+    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)), false, std::time::Instant::now());
     assert_eq!(MenuBody::hint(&menu).unwrap().note, "hotspot  ·  0123456789ABCDEF  ·  on · click to turn off");
     // the chosen pictures of the two slots stand on the buttons
     menu.icons.insert("hotspot".into(), "sky:airplane".into());
@@ -959,10 +973,10 @@ fn a_footer_button_that_cannot_be_used_sends_nothing_and_says_why() {
     menu.lay();
     for hit in [Hit::Airplane, Hit::Hotspot] {
         let at = centre(&menu.shown, &hit);
-        menu.pointer(Ev::Motion(at));
+        menu.pointer(Ev::Motion(at), false, std::time::Instant::now());
         assert_eq!(MenuBody::hint(&menu).unwrap().note, "Wi-Fi is off");
-        menu.pointer(press(at, true));
-        menu.pointer(press(at, false));
+        menu.pointer(press(at, true), false, std::time::Instant::now());
+        menu.pointer(press(at, false), false, std::time::Instant::now());
     }
     // the worker takes its commands in order: had a click above sent one, it would come before this one (airplane mode turns the radio off)
     menu.activate(Hit::WifiSwitch);
@@ -1028,7 +1042,7 @@ fn gallery() {
         menu.lay();
         let view = menu.view;
         println!("{page}-{name}: {} of {}", view.height(), menu.shown.height);
-        gallery::save(view.picture(&mut menu, &mut ui, gallery::DPR), page, name);
+        gallery::save(view.picture(&mut menu, &mut ui, gallery::DPR, std::time::Instant::now()), page, name);
     };
     let home = connected_home(SavedKey::Known("test-password-123".into()));
     let with = |name: &str, signal, saved_one: bool| { let mut r = if saved_one { saved(name) } else { row(name) }; r.signal = signal; r };
@@ -1070,10 +1084,10 @@ fn gallery() {
     save(open(960, &login, Expanded::Note(neighbour.key.clone()), Edit::default()), None, "wifi", "login-note");
     save(menu_on(489, long.clone()), None, "screenpad", "wifi-top");
     let mut bottom = menu_on(489, long.clone());
-    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) });
+    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) }, false, std::time::Instant::now());
     save(bottom, None, "screenpad", "wifi-bottom");
     let mut bottom = menu_on(489, long);
-    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) });
+    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) }, false, std::time::Instant::now());
     save(bottom, Some(Hit::Hotspot), "screenpad", "wifi-bottom-hotspot");
     save(open(489, &base, key_line, typed(10, false)), None, "screenpad", "wifi-key-line");
     let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Compact Keyboard", "input-keyboard", true, false), bt_device("Phone", "phone", false, false), bt_device("TV", "video-display", false, false), bt_device("Speaker", "audio-card", false, false)];

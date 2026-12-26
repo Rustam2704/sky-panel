@@ -503,8 +503,8 @@ fn gallery() {
     let (width, content) = boe.size(&mut ui);
     for (name, screen, hover) in [("hint-mode", 960, Hit::Mode(Mode::PowerSaver)), ("hint-touch", 960, Hit::Touchscreen("event14".into())), ("hint-slider", 960, slider("display1")), ("screenpad", 489, slider("display0"))] {
         boe.hover = Some(hover);
-        let view = crate::wayland::menu_view::MenuView::new(crate::wayland::menu_view::limit(Some(screen)), width, content);
-        gallery::save(view.picture(&mut boe, &mut ui, gallery::DPR), "power", name);
+        let view = crate::wayland::menu_view::MenuView::new(crate::wayland::menu_view::limit(Some(screen)), width, content, std::time::Instant::now());
+        gallery::save(view.picture(&mut boe, &mut ui, gallery::DPR, std::time::Instant::now()), "power", name);
     }
 }
 
