@@ -557,8 +557,15 @@ const MICONS_RESET_X: f64 = 849.0;
 fn micons_row_y(i: usize) -> f64 {
     474.0 + 38.0 * i as f64 + 19.0
 }
+/// Over a laptop and a monitor the rows are the two screens, the keyboard lock, the touchpad and the modes. The section's view
+/// (y 448..602) cuts the touchpad's row, the fourth: the wheel (a step is 3 rows of 26 px, `Gui::scroll_offset`) moves the rows
+/// up by one row, and every row stands where the one before it stood.
+fn micons_one_row_up(h: &mut H) {
+    h.send(Ev::Move(500.0, 500.0));
+    h.send(Ev::Wheel(38.0 / 78.0));
+}
 // the dialog (416 x 250, centred): the glyph grid at y 279 from x 258 in 56 px steps (a screen row offers upper, lower, laptop,
-// monitor; the other rows touchpad, key sounds, echo cancellation); the field at y 397; OK
+// monitor; the other rows keyboard lock, touchpad, key sounds, echo cancellation); the field at y 397; OK
 fn glyph_at(i: usize) -> (f64, f64) {
     (258.0 + 56.0 * i as f64 + 24.0, 279.0 + 24.0)
 }
@@ -566,17 +573,24 @@ fn glyph_at(i: usize) -> (f64, f64) {
 #[test]
 fn changing_a_row_to_a_glyph_writes_it_and_reset_takes_it_out() {
     let mut h = battery_selected();
-    // rows: eDP-1, DP-2, touchpad
+    // rows: eDP-1, DP-2, keyboard lock, touchpad
+    micons_one_row_up(&mut h);
     h.click(MICONS_CHANGE_X, micons_row_y(2));
-    h.click(glyph_at(0).0, glyph_at(0).1);
+    h.click(glyph_at(1).0, glyph_at(1).1);
     assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
     h.click(MICONS_RESET_X, micons_row_y(2));
+    assert!(item_of(&h, "battery").get("menu_icons").is_none_or(Value::is_null), "{}", h.json()["items"][0]);
+    h.click(MICONS_CHANGE_X, micons_row_y(1));
+    h.click(glyph_at(0).0, glyph_at(0).1);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["input_lock"], serde_json::json!("sky:input-lock"));
+    h.click(MICONS_RESET_X, micons_row_y(1));
     assert!(item_of(&h, "battery").get("menu_icons").is_none_or(Value::is_null), "{}", h.json()["items"][0]);
 }
 
 #[test]
 fn a_typed_theme_name_is_stored_with_ok_and_empty_text_does_nothing() {
     let mut h = battery_selected();
+    micons_one_row_up(&mut h);
     h.click(MICONS_CHANGE_X, micons_row_y(2));
     // OK is disabled while the field is empty
     h.click(490.0, 448.0);
@@ -600,7 +614,7 @@ fn the_sound_item_has_its_own_two_rows_and_a_screen_row_is_keyed_by_connector() 
     // the audio item (the list's fifth row from the end)
     select_from_end(&mut h, 4);
     h.click(MICONS_CHANGE_X, micons_row_y(1));
-    h.click(glyph_at(2).0, glyph_at(2).1);
+    h.click(glyph_at(3).0, glyph_at(3).1);
     assert_eq!(item_of(&h, "audio")["menu_icons"]["echo_cancel"], serde_json::json!("sky:echo-cancel"));
 }
 
