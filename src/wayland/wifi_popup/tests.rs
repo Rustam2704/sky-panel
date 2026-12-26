@@ -80,6 +80,49 @@ fn row(name: &str) -> WifiRow {
 }
 
 #[test]
+fn the_bar_of_the_network_list_is_dragged_and_pressed_without_activating_a_row() {
+    let mut menu = WifiPopup::default();
+    menu.snapshot = on((0..14).map(|i| row(&format!("Network {i}"))).collect());
+    menu.order = menu.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    menu.shown = menu.scene();
+    let (list, most) = (menu.shown.list, menu.shown.max_scroll());
+    let bar = menu.shown.bar(0.0).expect("a long list has a bar");
+    let slider = bar.slider();
+    assert_eq!((slider.0, slider.2), (f64::from(WIDTH) - 11.0, 8.0), "8 px wide, 3 px from the window's edge");
+    assert!(slider.3 >= 32.0);
+    let press = |down, pos| Ev::Button { button: Button::Left, down, pos };
+    // the slider is taken in its middle and pulled to the end of the lane and past it
+    let held = (slider.0 + 4.0, slider.1 + slider.3 / 2.0);
+    menu.input(Ev::Motion(held));
+    assert!(menu.bar_hot);
+    menu.input(press(true, held));
+    assert!(menu.dragging() && menu.pressed.is_none());
+    menu.input(Ev::Motion((held.0 - 100.0, list.1 + list.3 + 50.0)));
+    assert_eq!(menu.scroll, most);
+    menu.input(press(false, (held.0 - 100.0, list.1 + list.3 + 50.0)));
+    assert!(!menu.dragging() && !menu.bar_hot && menu.expanded.is_none(), "the release is no click on a row");
+    // a press on the lane above the slider brings the slider's middle there
+    menu.shown = menu.scene();
+    menu.input(press(true, (slider.0 + 4.0, list.1 + 4.0)));
+    assert_eq!(menu.scroll, 0.0);
+    menu.input(press(false, (slider.0 + 4.0, list.1 + 4.0)));
+    assert!(menu.expanded.is_none());
+}
+
+#[test]
+fn the_red_word_of_the_hotspot_note_is_a_word_of_the_note_in_every_language() {
+    for json in [include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/en.json"), include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json"), include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ua.json")] {
+        let words: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(json).expect("strings");
+        let (note, word) = (words["net.hotspot_client_hint"].as_str().expect("note"), words["net.hotspot_client_hint_word"].as_str().expect("word"));
+        let [before, red, after] = paint::marked(note, word);
+        assert_eq!((red, format!("{before}{red}{after}").as_str()), (word, note));
+        assert!(!before.is_empty() && !after.is_empty(), "{note}: the word stands inside the line");
+    }
+    assert_eq!(paint::marked("no such word here", "drops"), ["no such word here", "", ""]);
+    assert_eq!(paint::marked("drops", ""), ["drops", "", ""]);
+}
+
+#[test]
 fn dragging_the_network_list_scrolls_without_activating_a_row() {
     let mut menu = WifiPopup::default();
     menu.snapshot = on((0..14).map(|i| row(&format!("Network {i}"))).collect());
@@ -481,7 +524,7 @@ fn bt_receive_picture() {
     let scene = bt_scene(&BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) }, &Edit::default());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/btrow/bt-receive.png");
     std::fs::create_dir_all(path.parent().unwrap()).expect("picture directory");
-    paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(&path).expect("save picture");
+    paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(&path).expect("save picture");
 }
 
 #[test]
@@ -594,7 +637,7 @@ fn pictures() {
             if let Some((_, bottom)) = expanded.as_ref().and_then(|e| scene.row_span(e.key())) {
                 scene.scroll = (bottom - scene.list.3).max(0.0);
             }
-            let pm = paint::render(&mut ui, &scene, hover.as_ref(), dpr).expect("picture");
+            let pm = paint::render(&mut ui, &scene, hover.as_ref(), false, dpr).expect("picture");
             pm.save_png(root.join(format!("{name}@{dpr}.png"))).expect("save png");
         }
     }
@@ -610,17 +653,17 @@ fn pictures() {
             ("bluetooth-no-service", BtSnapshot::default(), Edit::default()),
         ];
         for (name, snapshot, pin) in &cases {
-            paint::render(&mut ui, &bt_scene(snapshot, pin), None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+            paint::render(&mut ui, &bt_scene(snapshot, pin), None, false, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
         }
         if let Ok(bus) = SystemBluez::connect() && let Ok(mut data) = bus.read() {
             crate::data::bluetooth_menu::sort_devices(&mut data.devices);
             let live = BtSnapshot { available: data.available, adapter: data.adapter.is_some(), powered: data.powered, devices: data.devices, ..BtSnapshot::default() };
-            paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");
+            paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, false, 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");
         }
     }
     let live = SystemNmBus::read_once().unwrap_or_else(|error| WifiSnapshot { error: Some(error), ..on(Vec::new()) });
     let scene = scene_of(&WifiSnapshot { airplane: Some(false), ..live }, None, &Edit::default());
-    paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
+    paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
 }
 
 fn connected_home(key: crate::data::wifi_menu::SavedKey) -> WifiRow {
@@ -673,7 +716,7 @@ fn key_line_picture() {
         guest.security = SecurityType::Open;
         let expanded = Expanded::Active(home.key.clone());
         let scene = scene_of(&on(vec![home, guest, row("Office")]), Some(&expanded), &Edit::default());
-        paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+        paint::render(&mut ui, &scene, None, false, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
 }
 
@@ -809,7 +852,7 @@ fn the_key_line_stays_when_its_network_vanishes() {
 fn menu_on(screen: i32, snapshot: WifiSnapshot) -> WifiPopup {
     let limit = menu_view::limit(Some(screen));
     let order = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-    let mut menu = WifiPopup { snapshot, order, limit, view: MenuView::new(limit, 0), ..WifiPopup::default() };
+    let mut menu = WifiPopup { snapshot, order, limit, view: MenuView::new(limit, WIDTH, 0), ..WifiPopup::default() };
     menu.lay();
     menu
 }
@@ -886,13 +929,14 @@ fn airplane_and_the_hotspot_are_two_buttons_whose_words_are_hints() {
     let rect = |menu: &WifiPopup, hit: Hit| menu.shown.fixed.iter().find(|i| i.hit.as_ref() == Some(&hit)).unwrap().rect;
     let (plane, spot) = (rect(&menu, Hit::Airplane), rect(&menu, Hit::Hotspot));
     assert_eq!((plane.1, plane.2, plane.3, spot.2, spot.3), (spot.1, spot.2, 40.0, plane.2, 40.0));
-    let words = |menu: &WifiPopup| menu.shown.fixed.iter().find_map(|i| match &i.draw { Draw::Label { text, .. } => Some((text.clone(), i.rect)), _ => None });
+    let words = |menu: &WifiPopup| menu.shown.fixed.iter().find_map(|i| match &i.draw { Draw::Label { text, .. } | Draw::Warning { text, .. } => Some((text.clone(), i.rect)), _ => None });
     assert_eq!(words(&menu), None, "nothing is said until it is asked");
     let height = menu.shown.height;
     menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)));
     menu.lay();
     let (text, at) = words(&menu).expect("what the hotspot costs");
     assert_eq!((text.as_str(), at.1, at.3), ("Turning it on drops the current Wi-Fi", spot.1, spot.3));
+    assert!(menu.shown.fixed.iter().any(|i| matches!(&i.draw, Draw::Warning { word, .. } if word == "drops")), "the word that costs the internet is the red one");
     assert_eq!(menu.shown.height, height);
     let hint = MenuBody::hint(&menu).expect("hint");
     assert_eq!((hint.title.as_str(), hint.note.as_str()), ("Hotspot", "off · click to turn on"));

@@ -305,7 +305,7 @@ impl App {
         let Some(view) = view.as_mut() else { return };
         let wanted = if body.follows_size() {
             let (width, content) = body.size(ui);
-            view.set_content(content);
+            view.set_size(width, content);
             Some((width, view.height()))
         } else { None };
         let view = *view;
@@ -440,7 +440,7 @@ impl App {
         // the size is measured with the menus' `Ui`; without it there is no picture either, and the body is told it did not open
         let Some(ui) = self.surfaces.menu_mut().1 else { body.closed(); return };
         let (width, content) = body.size(ui);
-        let view = MenuView::new(limit, content);
+        let view = MenuView::new(limit, width, content);
         let size = (width, view.height());
         self.take_keyboard(at);
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };

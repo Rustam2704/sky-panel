@@ -447,26 +447,42 @@ fn outline_faded(pm: &mut Pixmap, r: R, radius: f64, rgb: [u8; 3], opacity: f64,
 pub enum Lit {
     /// In its own colours.
     On,
-    /// In the secondary colour (one of several that is not chosen).
+    /// In the secondary colour: one of several that is not chosen, or a switch that is off. Nothing strikes a picture through
+    /// (owner 26.12): what is not lit is off, what is lit is on.
     Dim,
-    /// In the secondary colour and struck through (a switch that is off).
-    Struck,
 }
 
-/// A row's picture at [`scale::STATE_ICON`] px centred in `r`.
+/// A row's picture at [`scale::STATE_ICON`] px, the middle of its ink in the middle of `r`.
 pub fn state_picture(ui: &mut Ui, pm: &mut Pixmap, r: R, icon: &RowIcon, lit: Lit, opacity: f32, dpr: f64) {
     let pal = menu_palette(&ui.sky);
     let size = scale::STATE_ICON;
     let Some((mut picture, glyph)) = resolve_picture(ui, (icon.chosen.as_deref(), false), icon.auto, size as u32, dpr) else { return };
+    // the drawing is centred before its badge is put on: a badge sits in a corner and is no part of the drawing's middle
+    let off = ink_offset(&picture);
     if let Some(badge) = icon.badge { picture = menu_icons::with_badge(picture, badge, glyph, &pal); }
     if lit != Lit::On {
         // a painted picture keeps its shapes and colours, dimmed, where a drawing becomes one flat colour
         if glyph.is_some_and(menu_icons::Glyph::is_painted) { faded(&mut picture); } else { recolour(&mut picture, pal.secondary); }
     }
-    if lit == Lit::Struck { strike(&mut picture, pal.secondary); }
-    let x = (r.0 + (r.2 - size) / 2.0) * dpr;
-    let y = (r.1 + (r.3 - size) / 2.0) * dpr;
+    let x = (r.0 + (r.2 - size) / 2.0) * dpr - off.0;
+    let y = (r.1 + (r.3 - size) / 2.0) * dpr - off.1;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+}
+
+/// How far the middle of a picture's ink is from the middle of its square, in its own px: a drawing that does not fill its
+/// square evenly (a microphone with waves at one side) still stands in the middle of its button.
+fn ink_offset(picture: &Pixmap) -> (f64, f64) {
+    let (w, h) = (picture.width() as usize, picture.height() as usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (i, px) in picture.data().as_chunks::<4>().0.iter().enumerate() {
+        // the faint edge of a soft shadow is no ink
+        if px[3] > 32 {
+            let (x, y) = (i % w, i / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
+    if x0 >= x1 || y0 >= y1 { return (0.0, 0.0); }
+    ((x0 + x1) as f64 / 2.0 - w as f64 / 2.0, (y0 + y1) as f64 / 2.0 - h as f64 / 2.0)
 }
 
 /// The picture at half of its strength, colours kept: what a painted picture looks like while it is not the chosen one (its
@@ -485,19 +501,6 @@ fn recolour(picture: &mut Pixmap, rgb: [u8; 3]) {
             *channel = (u16::from(value) * alpha / 255) as u8;
         }
     }
-}
-
-/// A line from the lower left to the upper right corner with a gap around it, so it reads over a filled picture too.
-fn strike(picture: &mut Pixmap, rgb: [u8; 3]) {
-    let unit = picture.width() as f32 / 64.0;
-    let mut pb = PathBuilder::new();
-    pb.move_to(9.0 * unit, 55.0 * unit);
-    pb.line_to(55.0 * unit, 9.0 * unit);
-    let Some(path) = pb.finish() else { return };
-    let line = |width: f32| Stroke { width: width * unit, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
-    let clear = Paint { blend_mode: BlendMode::Clear, anti_alias: true, ..Paint::default() };
-    picture.stroke_path(&path, &clear, &line(13.0), Transform::identity(), None);
-    picture.stroke_path(&path, &paint_of(rgb, 1.0, false), &line(4.5), Transform::identity(), None);
 }
 
 /// The name of the control under the pointer, and what it does: a picture button has no words of its own.

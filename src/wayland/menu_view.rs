@@ -7,6 +7,7 @@ use tiny_skia::{BlendMode, FillRule, Paint, Pixmap, PixmapPaint, Transform};
 use super::input::{Button, Ev};
 use super::drag::DragScroll;
 use super::kit::{self, R};
+use super::scrollbar::{Bar, Grab};
 use super::own_menu::{After, MenuBody, MenuKey};
 use super::surfaces::Ui;
 
@@ -25,19 +26,24 @@ pub fn limit(screen: Option<i32>) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuView {
     limit: i32,
+    width: i32,
     content: i32,
     scroll: f64,
     grab: Option<DragScroll>,
+    /// The slider of the bar is held; the pointer is over it.
+    bar_grab: Option<Grab>,
+    bar_hot: bool,
     /// What the last event brought into sight: a body that grew by that event is measured after it, so it is shown again then.
     shown: Option<R>,
 }
 
 impl MenuView {
-    pub fn new(limit: i32, content: i32) -> Self { Self { limit, content, scroll: 0.0, grab: None, shown: None } }
+    /// `width` and `content`: the size the body asks for (`MenuBody::size`).
+    pub fn new(limit: i32, width: i32, content: i32) -> Self { Self { limit, width, content, scroll: 0.0, grab: None, bar_grab: None, bar_hot: false, shown: None } }
 
-    /// The contents have a new height; the scroll stays inside it.
-    pub fn set_content(&mut self, content: i32) {
-        self.content = content;
+    /// The contents have a new size; the scroll stays inside it.
+    pub fn set_size(&mut self, width: i32, content: i32) {
+        (self.width, self.content) = (width, content);
         self.scroll = self.scroll.clamp(0.0, self.travel());
         if let Some(r) = self.shown.take() { self.reveal(r); }
     }
@@ -48,23 +54,50 @@ impl MenuView {
         let next = scroll.clamp(0.0, self.travel());
         std::mem::replace(&mut self.scroll, next) != next
     }
+    /// The bar of a menu that scrolls, in a window `width` px wide.
+    fn bar(&self, width: f64) -> Option<Bar> { Bar::new((0.0, 0.0, width, f64::from(self.height())), f64::from(self.content), self.scroll) }
+    /// The pointer is at `p`: is the slider under it lit now, and did that change.
+    fn point_bar(&mut self, p: (f64, f64)) -> bool {
+        let hot = self.bar(f64::from(self.width)).is_some_and(|bar| bar.over_slider(p));
+        std::mem::replace(&mut self.bar_hot, hot) != hot
+    }
 
     /// One event of the window: the scroll takes the wheel the body did not use and a drag that is not the body's.
     pub fn input(&mut self, body: &mut dyn MenuBody, ev: Ev) -> (bool, After) {
         let inner = |scroll: f64, p: (f64, f64)| (p.0, p.1 + scroll);
         match ev {
-            Ev::Enter(p) => body.input(Ev::Enter(inner(self.scroll, p))),
+            Ev::Enter(p) => {
+                let lit = self.point_bar(p);
+                let (changed, after) = body.input(Ev::Enter(inner(self.scroll, p)));
+                (changed || lit, after)
+            }
             Ev::Motion(p) => {
+                if let Some((grab, bar)) = self.bar_grab.zip(self.bar(f64::from(self.width))) {
+                    return (self.scroll_to(grab.moved_to(&bar, p.1)), After::Nothing);
+                }
+                let lit = self.point_bar(p);
                 if self.travel() > 0.0 && !body.dragging()
                     && let Some((want, began)) = self.grab.as_mut().and_then(|grab| grab.moved_to(p.1)) {
                     if began { let _ = body.input(Ev::Cancel); }
                     let changed = self.scroll_to(want);
                     return (changed || began, After::Nothing);
                 }
-                body.input(Ev::Motion(inner(self.scroll, p)))
+                let (changed, after) = body.input(Ev::Motion(inner(self.scroll, p)));
+                (changed || lit, after)
             }
             Ev::Button { button, down, pos } => {
                 if button == Button::Left {
+                    // the bar's press and its release are the bar's alone: the body under the strip hears neither
+                    if down && let Some(bar) = self.bar(f64::from(self.width)).filter(|bar| bar.over(pos)) {
+                        let (grab, want) = bar.press(pos.1);
+                        (self.bar_grab, self.grab) = (Some(grab), None);
+                        self.scroll_to(want);
+                        return (true, After::Nothing);
+                    }
+                    if !down && self.bar_grab.take().is_some() {
+                        self.point_bar(pos);
+                        return (true, After::Nothing);
+                    }
                     let ended = self.grab.take();
                     if down { self.grab = Some(DragScroll::begin(pos.1, self.scroll)); }
                     // the body's press was cancelled when the scroll began: its release is nobody's click
@@ -83,8 +116,12 @@ impl MenuView {
                 (true, After::Nothing)
             }
             Ev::WheelX { steps, pos } => body.input(Ev::WheelX { steps, pos: inner(self.scroll, pos) }),
-            Ev::Leave => { self.grab = None; body.input(Ev::Leave) }
-            Ev::Cancel => { self.grab = None; body.input(Ev::Cancel) }
+            Ev::Leave | Ev::Cancel => {
+                let lit = self.bar_grab.is_some() || self.bar_hot;
+                (self.grab, self.bar_grab, self.bar_hot) = (None, None, false);
+                let (changed, after) = body.input(ev);
+                (changed || lit, after)
+            }
         }
     }
 
@@ -124,10 +161,8 @@ impl MenuView {
             pm.fill_path(&outside, &clear, FillRule::EvenOdd, Transform::identity(), None);
         }
         kit::outline(&mut pm, (0.0, 0.0, w, h), CORNER, ui.sky.border, dpr);
-        let track = h - 2.0 * CORNER;
-        let thumb = (track * h / f64::from(self.content)).max(24.0);
-        let y = CORNER + (track - thumb) * self.scroll / self.travel().max(1.0);
-        kit::fill(&mut pm, (w - 6.0, y, 3.0, thumb), 1.5, ui.sky.light, 0.45, dpr);
+        debug_assert!((h - f64::from(self.height())).abs() < 1e-9);
+        if let Some(bar) = self.bar(w) { bar.paint(&mut pm, self.bar_hot || self.bar_grab.is_some(), dpr); }
         Some(pm)
     }
 }
@@ -169,13 +204,50 @@ mod tests {
         assert_eq!(limit(Some(960)), 384);
         assert_eq!(limit(Some(489)), 195);
         assert_eq!(limit(None), i32::MAX);
-        assert_eq!(MenuView::new(limit(Some(960)), 562).height(), 384);
-        assert_eq!(MenuView::new(limit(Some(960)), 192).height(), 192, "a small menu keeps its height");
+        assert_eq!(MenuView::new(limit(Some(960)), 200, 562).height(), 384);
+        assert_eq!(MenuView::new(limit(Some(960)), 200, 192).height(), 192, "a small menu keeps its height");
+    }
+
+    #[test]
+    fn the_bar_is_pressed_and_dragged_without_a_word_to_the_body() {
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
+        let at = |y: f64, down: bool| Ev::Button { button: Button::Left, down, pos: (195.0, y) };
+        // the slider is 194 * 200 / 300 px of a lane of 194: a press under it brings its middle there, as far as the lane goes
+        assert!(view.input(&mut body, at(190.0, true)).0);
+        assert_eq!(view.scroll, 100.0, "the end of the lane is the end of the contents");
+        assert!(view.input(&mut body, Ev::Motion((60.0, 3.0))).0, "a held slider follows the pointer wherever it is");
+        assert_eq!(view.scroll, 0.0);
+        assert!(view.input(&mut body, at(3.0, false)).0);
+        assert!(body.seen.is_empty(), "{:?}", body.seen);
+        // a press on the slider itself moves nothing; the release lets it go
+        view.input(&mut body, at(50.0, true));
+        view.input(&mut body, at(50.0, false));
+        assert_eq!((view.scroll, body.seen.len()), (0.0, 0));
+        view.input(&mut body, Ev::Motion((195.0, 180.0)));
+        assert_eq!(view.scroll, 0.0, "a slider that was let go does not follow the pointer");
+        // beside the strip a press is the body's
+        view.input(&mut body, Ev::Button { button: Button::Left, down: true, pos: (180.0, 100.0) });
+        assert!(matches!(body.seen.last(), Some(Ev::Button { down: true, .. })));
+    }
+
+    #[test]
+    fn the_slider_is_lit_under_the_pointer_and_a_menu_that_fits_has_no_bar() {
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
+        view.input(&mut body, Ev::Motion((195.0, 50.0)));
+        assert!(view.bar_hot);
+        view.input(&mut body, Ev::Motion((195.0, 150.0)));
+        assert!(!view.bar_hot, "the lane under the slider is not the slider");
+        view.input(&mut body, Ev::Motion((195.0, 50.0)));
+        view.input(&mut body, Ev::Leave);
+        assert!(!view.bar_hot);
+        let (mut fits, mut body) = (MenuView::new(400, 200, 300), Body::default());
+        fits.input(&mut body, Ev::Button { button: Button::Left, down: true, pos: (195.0, 100.0) });
+        assert!(fits.bar_grab.is_none() && body.seen.len() == 1, "the press at the right edge is the body's");
     }
 
     #[test]
     fn the_wheel_scrolls_what_the_body_leaves() {
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         assert!(view.input(&mut body, Ev::Wheel { steps: -1.0, pos: (10.0, 20.0) }).0);
         assert_eq!(view.scroll, 48.0);
         assert_eq!(body.seen.last(), Some(&Ev::Motion((10.0, 68.0))), "the control now under the pointer lights");
@@ -185,13 +257,13 @@ mod tests {
         body.takes_wheel = true;
         view.input(&mut body, Ev::Wheel { steps: 1.0, pos: (10.0, 20.0) });
         assert_eq!(view.scroll, 100.0, "a slider under the pointer keeps the wheel");
-        view.set_content(220);
+        view.set_size(200, 220);
         assert_eq!(view.scroll, 20.0);
     }
 
     #[test]
     fn a_drag_scrolls_and_does_not_click_and_a_slider_keeps_its_drag() {
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         view.input(&mut body, press(150.0, true));
         view.input(&mut body, Ev::Motion((10.0, 145.0)));
         assert_eq!(view.scroll, 0.0, "a finger that trembles still clicks");
@@ -201,7 +273,7 @@ mod tests {
         view.input(&mut body, press(90.0, false));
         assert_eq!(body.seen.len(), before, "the release after a scroll reaches nothing");
 
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         view.input(&mut body, press(20.0, true));
         view.input(&mut body, Ev::Motion((90.0, 120.0)));
         assert_eq!((view.scroll, body.seen.last()), (0.0, Some(&Ev::Motion((90.0, 120.0)))));
@@ -209,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_body_drag_keeps_the_page_still_from_the_press() {
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         view.input(&mut body, press(20.0, true));
         assert!(body.dragging());
         view.input(&mut body, Ev::Motion((10.0, 110.0)));
@@ -221,7 +293,7 @@ mod tests {
 
     #[test]
     fn the_focus_comes_into_sight() {
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         body.focus = Some((0.0, 240.0, 50.0, 40.0));
         view.key(&mut body, MenuKey::Tab);
         assert_eq!(view.scroll, 96.0);
@@ -232,21 +304,21 @@ mod tests {
 
     #[test]
     fn what_a_key_opened_comes_into_sight_when_the_contents_have_grown() {
-        let (mut view, mut body) = (MenuView::new(200, 210), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 210), Body::default());
         body.focus = Some((0.0, 160.0, 50.0, 130.0));
         view.key(&mut body, MenuKey::Enter);
         assert_eq!(view.scroll, 10.0, "the end of the contents as they were");
-        view.set_content(310);
+        view.set_size(200, 310);
         assert_eq!(view.scroll, 106.0);
         view.scroll_to(0.0);
-        view.set_content(310);
+        view.set_size(200, 310);
         assert_eq!(view.scroll, 0.0, "shown once");
     }
 
     #[test]
     fn the_seen_part_has_the_menus_corners() {
         let mut ui = crate::wayland::gallery::ui();
-        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        let (mut view, mut body) = (MenuView::new(200, 200, 300), Body::default());
         view.scroll_to(100.0);
         let pm = view.picture(&mut body, &mut ui, 2.0).expect("picture");
         assert_eq!((pm.width(), pm.height()), (400, 400));

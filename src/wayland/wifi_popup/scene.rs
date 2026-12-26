@@ -10,6 +10,7 @@
 use super::kit::scale::{BUTTON, BUTTON_TEXT_INSET, GAP, GROUP, INSET, OPTICAL, PAD, ROW, ROW2, STATE_BUTTON};
 use super::kit::{ButtonKind, Hint, R, RowIcon, inside, row_plate};
 use super::{Edit, Expanded};
+use crate::wayland::scrollbar::Bar;
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, DeviceMethod, ReceiveMode};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState, status_line};
@@ -130,6 +131,8 @@ pub enum Draw {
     IconButton { icon: &'static str, enabled: bool },
     /// One line of text: BODY, or CAPTION when `small`.
     Label { text: String, tone: Tone, small: bool },
+    /// One CAPTION line in the secondary colour whose `word` is written in the colour of danger.
+    Warning { text: String, word: String },
     Switch { on: bool, enabled: bool },
     /// `kit::text_button`; a ghost button may write its text ending on the right column (`Right`), not centred in `rect`.
     Button { label: String, kind: ButtonKind, enabled: bool, align: Side },
@@ -141,7 +144,7 @@ pub enum Draw {
     /// field).
     /// `bars` is how many arcs of its signal glyph are lit, in the icon column before the name.
     Net { name: String, caption: String, caption_tone: Tone, third: String, chosen: bool, right: String, tone: Tone, lock: bool, reserve: f64, top: f64, bars: u8 },
-    /// A picture button (airplane mode, the hotspot): the chosen picture or the panel's glyph, struck through while it is off.
+    /// A picture button (airplane mode, the hotspot): the chosen picture or the panel's glyph, lit while it is on and in the secondary colour while it is off.
     State { icon: RowIcon, on: bool, enabled: bool },
     /// A Bluetooth device on a row plate: its icon, name, and its state under the name (the connected one is the chosen row);
     /// `reserve` is the width of what lies at the right end of the row (the forget button), kept clear of the name.
@@ -178,6 +181,11 @@ pub struct Scene {
 impl Scene {
     pub fn max_scroll(&self) -> f64 {
         (self.content - self.list.3).max(0.0)
+    }
+
+    /// The bar of the list when it is scrolled by `scroll`; `None` for a list that is shown whole.
+    pub fn bar(&self, scroll: f64) -> Option<Bar> {
+        Bar::new(self.list, self.content, scroll)
     }
 
     /// The control under the pointer: a fixed one, else a row of the list.
@@ -542,9 +550,14 @@ fn footer(view: &View<'_>, s: &Strings, scene: &mut Scene, y: f64, why: &str) {
     let Some(hotspot) = &snap.hotspot else { return };
     state_button(Slot::Hotspot, Glyph::Hotspot, hotspot.active, hotspot.sensitive, Hit::Hotspot, s.t("net.hotspot"), hotspot_details(hotspot.active, &hotspot.name, &hotspot.password));
     if hotspot.active || view.hover == Some(&Hit::Hotspot) {
-        let words = s.t(if hotspot.client && !hotspot.active { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" });
         let left = x - GAP + STATE_TEXT_GAP;
-        scene.fixed.push(caption(words.to_string(), (left, y, W - PAD - left, STATE_BUTTON)));
+        let rect = (left, y, W - PAD - left, STATE_BUTTON);
+        scene.fixed.push(if hotspot.client && !hotspot.active {
+            // turning it on costs the internet this machine is on: the word that says so is red (owner 26.12)
+            Item { rect, draw: Draw::Warning { text: s.t("net.hotspot_client_hint").to_string(), word: s.t("net.hotspot_client_hint_word").to_string() }, hit: None }
+        } else {
+            caption(s.t("net.hotspot_off_hint").to_string(), rect)
+        });
     }
 }
 

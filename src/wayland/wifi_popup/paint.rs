@@ -85,6 +85,16 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             let style = kit::style(ui, if *small { CAPTION_PT } else { BODY_PT }, tone(ui, *t), dpr);
             kit::text(ui, pm, text, r, Align::Left, &style);
         }
+        Draw::Warning { text, word } => {
+            let plain = kit::style(ui, CAPTION_PT, tone(ui, Tone::Secondary), dpr);
+            let red = kit::style(ui, CAPTION_PT, tone(ui, Tone::Danger), dpr);
+            let mut x = r.0;
+            for (part, style) in marked(text, word).into_iter().zip([&plain, &red, &plain]) {
+                if !part.is_empty() {
+                    x += kit::text(ui, pm, part, (x, r.1, (r.0 + r.2 - x).max(0.0), r.3), Align::Left, style);
+                }
+            }
+        }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
         Draw::Button { label, kind, enabled, align } => {
             let look = Look { enabled: *enabled, ..look };
@@ -104,7 +114,7 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
         }
         Draw::State { icon, on, enabled } => {
             kit::plate(pm, r, if *on { Plate::On } else { Plate::Off }, Look { enabled: *enabled, ..look }, &sky, dpr);
-            kit::state_picture(ui, pm, r, icon, if *on { Lit::On } else { Lit::Struck }, if *enabled { 1.0 } else { 0.5 }, dpr);
+            kit::state_picture(ui, pm, r, icon, if *on { Lit::On } else { Lit::Dim }, if *enabled { 1.0 } else { 0.5 }, dpr);
         }
         Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top, bars } => {
             if *chosen {
@@ -197,7 +207,16 @@ fn fade(view: &mut Pixmap, top: bool, bottom: bool, dpr: f64) {
 }
 
 /// The menu's picture at `dpr` (device size `WIDTH x scene.height` times `dpr`, rounded up).
-pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Option<Pixmap> {
+/// A line in three parts: before its marked `word`, the word, after it. A line without the word is one part.
+pub(super) fn marked<'a>(text: &'a str, word: &str) -> [&'a str; 3] {
+    match text.find(word).filter(|_| !word.is_empty()) {
+        Some(at) => [&text[..at], &text[at..at + word.len()], &text[at + word.len()..]],
+        None => [text, "", ""],
+    }
+}
+
+/// `bar_hot`: the slider of the list's bar is under the pointer or held.
+pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, bar_hot: bool, dpr: f64) -> Option<Pixmap> {
     let height = f64::from(scene.height);
     let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (height * dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
@@ -222,10 +241,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Opti
             fade(&mut view, top, bottom, dpr);
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        if scene.max_scroll() > 0.0 {
-            let bar = (list.3 * list.3 / scene.content).max(24.0);
-            let y = list.1 + (list.3 - bar) * scene.scroll / scene.max_scroll();
-            kit::fill(&mut pm, (list.0 + list.2 - 5.0, y, 3.0, bar), 1.5, sky.muted, 1.0, dpr);
+        if let Some(bar) = scene.bar(scene.scroll) {
+            bar.paint(&mut pm, bar_hot, dpr);
         }
     }
     Some(pm)

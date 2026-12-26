@@ -70,7 +70,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
             }
             Draw::Switch { on, icon } => {
                 kit::plate(&mut pm, r, if *on { Plate::On } else { Plate::Off }, look, &sky, dpr);
-                kit::state_picture(ui, &mut pm, r, icon, if *on { Lit::On } else { Lit::Struck }, 1.0, dpr);
+                kit::state_picture(ui, &mut pm, r, icon, if *on { Lit::On } else { Lit::Dim }, 1.0, dpr);
             }
             Draw::Button { label, danger } => kit::text_button(ui, &mut pm, r, label, if *danger { ButtonKind::Danger } else { ButtonKind::Ghost }, look, dpr),
             Draw::Gear => kit::icon_button(ui, &mut pm, r, Some("Sky-Dark-Icons"), "preferences-system-symbolic", look, dpr),

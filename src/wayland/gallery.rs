@@ -39,8 +39,8 @@ pub(crate) const SCREENPAD: i32 = 195;
 
 /// Writes the menu as its window shows it: no higher than `limit`, with the hint of the control under the pointer.
 pub(crate) fn save_window(body: &mut dyn MenuBody, ui: &mut Ui, limit: i32, menu: &str, state: &str) {
-    let content = body.size(ui).1;
-    save(MenuView::new(limit, content).picture(body, ui, DPR), menu, state);
+    let (width, content) = body.size(ui);
+    save(MenuView::new(limit, width, content).picture(body, ui, DPR), menu, state);
 }
 
 /// Writes one picture as `<menu>-<state>.png`; a menu that drew nothing fails the test.

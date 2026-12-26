@@ -11,7 +11,7 @@ use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, OPTICAL, PAD, ROW, STATE_BU
 
 pub const WIDTH: i32 = 440;
 const WIDTH_F: f64 = WIDTH as f64;
-/// The picture's glyph stands at PAD, the slider's box starts after the icon column.
+/// The picture stands in the middle of its button at the row's start, the slider's box starts after the icon column.
 pub const SLIDER_X: f64 = PAD + 28.0;
 /// Between the number of a slider and the settings gear at the top right.
 const GEAR_GAP: f64 = 8.0;

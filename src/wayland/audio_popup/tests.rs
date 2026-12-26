@@ -246,11 +246,11 @@ fn devices(kind:&str,n:usize) -> Vec<AudioDevice> { (0..n).map(|i|AudioDevice { 
         m.snapshot.default_sink="sink-1".into(); m
     };
     let mut draw=|m:&mut AudioMenu,limit:i32,click:Option<Hit>,state:&str| {
-        let mut view=MenuView::new(limit,m.scene().height);
+        let mut view=MenuView::new(limit,scene::WIDTH,m.scene().height);
         if let Some(r)=click.and_then(|h| m.scene().rect(&h)) {
             let pos=(r.0+r.2/2.0,r.1+r.3/2.0);
             for down in [true,false] { view.input(m,Ev::Button { button:Button::Left,down,pos }); }
-            view.set_content(m.scene().height);
+            view.set_size(scene::WIDTH,m.scene().height);
         }
         gallery::save(view.picture(m,&mut ui,gallery::DPR),"audio",state);
     };

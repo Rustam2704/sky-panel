@@ -462,10 +462,10 @@ fn gallery() {
     boe.snapshot.battery = battery(BatteryStatus::Discharging);
     boe.snapshot.active = Some(Mode::PowerSaver);
     boe.snapshot.touchscreens[1].on = false;
-    let content = boe.size(&mut ui).1;
+    let (width, content) = boe.size(&mut ui);
     for (name, screen, hover) in [("hint-mode", 960, Hit::Mode(Mode::PowerSaver)), ("hint-touch", 960, Hit::Touchscreen("event14".into())), ("hint-slider", 960, slider("display1")), ("screenpad", 489, slider("display0"))] {
         boe.hover = Some(hover);
-        let view = crate::wayland::menu_view::MenuView::new(crate::wayland::menu_view::limit(Some(screen)), content);
+        let view = crate::wayland::menu_view::MenuView::new(crate::wayland::menu_view::limit(Some(screen)), width, content);
         gallery::save(view.picture(&mut boe, &mut ui, gallery::DPR), "power", name);
     }
 }

@@ -494,8 +494,8 @@ fn gallery() {
         })
     };
     let mut shot = |menu: &mut WeatherMenu, screen: i32, scroll: f64, name: &str| {
-        let content = menu.size(&mut ui).1;
-        let mut view = MenuView::new(limit(Some(screen)), content);
+        let (width, content) = menu.size(&mut ui);
+        let mut view = MenuView::new(limit(Some(screen)), width, content);
         if scroll != 0.0 { view.input(menu, Ev::Wheel { steps: -scroll, pos: (200.0, 60.0) }); menu.hover = None; }
         gallery::save(view.picture(menu, &mut ui, gallery::DPR), "weather", name);
     };

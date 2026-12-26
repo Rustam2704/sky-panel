@@ -2,16 +2,14 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use super::scene::{Draw, Hit, Item, Scene, WIDTH};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, INSET, PAD, RADIUS};
+use crate::wayland::kit::scale::{BODY_PT, INSET, RADIUS};
 use crate::wayland::kit::{self, Align, Lit, Look, Plate};
 use crate::wayland::surfaces::Ui;
 
-/// The speaker starts at PAD (4:3, 24 px wide, so 18 px high); the microphone's own drawing fills about half of its
-/// square, so its square is larger: both are about as high as the other looks.
+/// The speaker is 4:3 (24 px wide, so 18 px high); the microphone's own drawing fills about half of its square, so its
+/// square is larger: both are about as high as the other looks.
 const SPEAKER: (f64, f64) = (24.0, 18.0);
 const MICROPHONE: f64 = 31.0;
-/// The width of the microphone drawing's ink: it is centred so that its left edge stands at PAD like the speaker's.
-const MICROPHONE_INK: f64 = 12.5;
 /// The 100 % mark across the trough is this high (the trough is 8).
 const MARK_HEIGHT: f64 = 12.0;
 
@@ -41,8 +39,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
                 if let (Some(svg),Some(s)) = (svg,state) {
                     let (w, h) = if *row == 0 { SPEAKER } else { (MICROPHONE, MICROPHONE) };
-                    // the speaker's left edge stands at PAD, the microphone is centred on the icon column
-                    let x = if *row == 0 { PAD } else { PAD + MICROPHONE_INK / 2.0 - w/2.0 };
+                    // each picture stands in the middle of its button (owner 26.12); the microphone's ink is in the middle of its square
+                    let x = r.0 + (r.2 - w) / 2.0;
                     let y = r.1+(r.3-h)/2.0;
                     if let Some(icon) = rasterise(svg,(w*dpr).round() as u32,(h*dpr).round() as u32) {
                         pm.draw_pixmap((x*dpr).round() as i32,(y*dpr).round() as i32,icon.as_ref(),&PixmapPaint { opacity: if *row == 0 && !s.available { 0.5 } else { 1.0 }, ..PixmapPaint::default() },Transform::identity(),None);
@@ -62,7 +60,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
             Draw::Switch { on,refused,icon } => {
                 kit::plate(&mut pm,r,if *on { Plate::On } else { Plate::Off },look,&sky,dpr);
                 // the plate is the wish; a wish the server did not grant has the picture of what is so
-                kit::state_picture(ui,&mut pm,r,icon,if *on != *refused { Lit::On } else { Lit::Struck },1.0,dpr);
+                kit::state_picture(ui,&mut pm,r,icon,if *on != *refused { Lit::On } else { Lit::Dim },1.0,dpr);
                 if *refused { kit::outline(&mut pm,r,RADIUS,sky.danger,dpr); }
             }
             Draw::Action(icon) => {

@@ -17,6 +17,7 @@ pub mod wifi_popup;
 pub(crate) use wifi_popup::kit;
 pub mod menu_keyboard;
 pub(crate) mod drag;
+pub(crate) mod scrollbar;
 pub mod menu_view;
 pub mod own_menu;
 pub mod osd;
