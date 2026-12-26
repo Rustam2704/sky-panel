@@ -39,6 +39,9 @@ pub struct PowerItem {
     over: Vec<GlyphPicture>,
     turn: usize,
     hover: bool,
+    /// The time of the first tick under the pointer: the turning begins there, at the first picture, every time the pointer
+    /// comes (owner 26.12).
+    began: Option<i64>,
 }
 
 impl PowerItem {
@@ -46,7 +49,7 @@ impl PowerItem {
     /// under the pointer too); `ink`: the theme's text colour.
     pub fn new(placed: impl Into<Placed>, dpr: f64, svg: Option<&str>, ink: &str) -> PowerItem {
         let (placed, sign) = (placed.into(), sign(ink));
-        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], turn: 0, hover: false }
+        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], turn: 0, hover: false, began: None }
     }
 
     /// Pictures of the collection in the place of the sign and the disc (`None`: the sign and the disc).
@@ -98,7 +101,11 @@ impl Item for PowerItem {
     }
 
     fn set_hover(&mut self, hover: bool) -> Option<IRect> {
-        (std::mem::replace(&mut self.hover, hover) != hover).then(|| self.bounds())
+        let changed = std::mem::replace(&mut self.hover, hover) != hover;
+        if changed {
+            (self.turn, self.began) = (0, None);
+        }
+        changed.then(|| self.bounds())
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
@@ -115,7 +122,9 @@ impl Item for PowerItem {
 
     fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
         self.tick_period_ms()?;
-        let turn = now_ms.div_euclid(i64::from(TURN_MS)).rem_euclid(self.over.len() as i64) as usize;
+        // the first tick comes one period after the pointer: the second picture is due then
+        let began = *self.began.get_or_insert(now_ms - i64::from(TURN_MS));
+        let turn = (now_ms - began).div_euclid(i64::from(TURN_MS)).rem_euclid(self.over.len() as i64) as usize;
         (std::mem::replace(&mut self.turn, turn) != turn).then(|| self.bounds())
     }
 }
@@ -214,5 +223,31 @@ mod tests {
         assert_eq!((red(&painted(&mut power)), power.on_tick(i64::from(TURN_MS) + 1)), (0, None));
         power.set_hover(false);
         assert_eq!((power.tick_period_ms(), power.on_tick(0)), (None, None));
+    }
+
+    #[test]
+    fn every_hover_begins_the_turning_at_the_first_picture() {
+        let plain = |rgb: [u8; 3]| {
+            let mut p = Pixmap::new(20, 20).expect("pixmap");
+            p.data_mut().as_chunks_mut::<4>().0.fill([rgb[0], rgb[1], rgb[2], 255]);
+            p
+        };
+        let art = ButtonArt { rest: plain([200, 200, 200]), lit: vec![plain([200, 0, 0]), plain([0, 200, 0]), plain([0, 0, 200])] };
+        let mut power = item(1.0).with_art(Some(&art));
+        let period = i64::from(TURN_MS);
+        power.set_hover(true);
+        power.on_tick(1000);
+        power.on_tick(1000 + period);
+        assert_eq!(power.turn, 2);
+        power.set_hover(false);
+        assert_eq!(power.set_hover(true), Some(power.bounds()));
+        assert_eq!(power.turn, 0, "the first picture stands under the pointer at once, not the one the last turning ended on");
+        // the clock stands in the middle of a period of the old turning: the new one goes on from its own first picture
+        assert_eq!(power.on_tick(1000 + period + 50), Some(power.bounds()));
+        assert_eq!(power.turn, 1);
+        assert_eq!((power.on_tick(1000 + 2 * period + 49), power.turn), (None, 1));
+        power.on_tick(1000 + 2 * period + 50);
+        power.on_tick(1000 + 3 * period + 50);
+        assert_eq!(power.turn, 0, "after the last picture the first one again");
     }
 }
