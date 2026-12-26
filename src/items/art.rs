@@ -98,7 +98,7 @@ pub struct Moves { pub frames: usize, pub ms: u32 }
 #[derive(Debug, Default)]
 pub struct Motion {
     moves: Option<Moves>,
-    /// the time of the first frame
+    /// the step of the clock (whole periods of the movement) the first frame stands on
     began: Option<i64>,
     frame: usize,
 }
@@ -121,9 +121,14 @@ impl Motion {
     /// True: another frame is seen now.
     pub fn tick(&mut self, now_ms: i64) -> bool {
         let Some(Moves { frames, ms }) = self.moves else { return false };
+        // The ticks come on the clock's grid of the period, each a few ms after its time and never by the same amount. Frames are
+        // counted in whole steps of that grid: counted from the instant of the first tick, a tick that came sooner after its time
+        // than the first one fell short of a period, its frame stood for two ticks and the next one was skipped (a turning
+        // picture jerked, owner 26.12).
+        let step = now_ms.div_euclid(i64::from(ms));
         // the first tick comes one period after the start: the second frame is due then
-        let began = *self.began.get_or_insert(now_ms - i64::from(ms));
-        let frame = (now_ms - began).div_euclid(i64::from(ms)).rem_euclid(frames as i64) as usize;
+        let began = *self.began.get_or_insert(step - 1);
+        let frame = (step - began).rem_euclid(frames as i64) as usize;
         std::mem::replace(&mut self.frame, frame) != frame
     }
 }
@@ -802,12 +807,23 @@ mod tests {
         let moves = Some(Moves { frames: 3, ms: 100 });
         assert_eq!((motion.tick(5), motion.period_ms(), motion.set(moves)), (false, None, false));
         assert_eq!(motion.period_ms(), Some(100));
-        assert!(motion.tick(1000) && motion.frame() == 1);
+        // the first tick, 9 ms after its time
+        assert!(motion.tick(1009) && motion.frame() == 1);
         // the clock of another item ticks in between
-        assert!(!motion.tick(1050) && motion.tick(1100) && motion.frame() == 2);
+        assert!(!motion.tick(1058) && motion.tick(1108) && motion.frame() == 2);
         assert!(!motion.set(moves) && motion.frame() == 2, "the same movement goes on");
         assert!(motion.set(None) && motion.frame() == 0, "it ends: the first frame is seen again");
         assert!(!motion.tick(1200) && !motion.set(moves) && motion.frame() == 0);
+    }
+
+    #[test]
+    fn every_tick_of_the_clock_is_one_frame_however_late_each_one_comes() {
+        let mut motion = Motion::default();
+        motion.set(Some(Moves { frames: 8, ms: 80 }));
+        // the timer fires 8 ms after each multiple of the period, then as late as the machine lets it: the first tick is the latest
+        let late = [19, 8, 12, 9, 17, 8, 10, 15, 8, 11];
+        let seen: Vec<usize> = late.iter().enumerate().map(|(i, late)| { motion.tick(4000 + 80 * i as i64 + late); motion.frame() }).collect();
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7, 0, 1, 2], "no frame stands for two ticks and none is skipped");
     }
 
     #[test]

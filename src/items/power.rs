@@ -227,19 +227,23 @@ mod tests {
         let art = ButtonArt { rest: plain([200, 200, 200]), lit: Reel::plain(vec![plain([200, 0, 0]), plain([0, 200, 0]), plain([0, 0, 200])], TURN_MS) };
         let mut power = item(1.0).with_art(Some(&art));
         let period = i64::from(TURN_MS);
+        // the clock ticks a few ms after every multiple of the period
         power.set_hover(true);
-        power.on_tick(1000);
-        power.on_tick(1000 + period);
+        power.on_tick(13 * period + 9);
+        power.on_tick(14 * period + 8);
         assert_eq!(power.motion.frame(), 2);
         power.set_hover(false);
         assert_eq!(power.set_hover(true), Some(power.bounds()));
         assert_eq!(power.motion.frame(), 0, "the first picture stands under the pointer at once, not the one the last turning ended on");
-        // the clock stands in the middle of a period of the old turning: the new one goes on from its own first picture
-        assert_eq!(power.on_tick(1000 + period + 50), Some(power.bounds()));
+        // the next tick of the clock is the second picture, wherever the old turning stood
+        assert_eq!(power.on_tick(15 * period + 9), Some(power.bounds()));
         assert_eq!(power.motion.frame(), 1);
-        assert_eq!((power.on_tick(1000 + 2 * period + 49), power.motion.frame()), (None, 1));
-        power.on_tick(1000 + 2 * period + 50);
-        power.on_tick(1000 + 3 * period + 50);
+        // the clock of another item in between changes nothing
+        assert_eq!((power.on_tick(15 * period + 50), power.motion.frame()), (None, 1));
+        // a tick that comes sooner after its time than the last one is the next picture all the same
+        assert_eq!(power.on_tick(16 * period + 1), Some(power.bounds()));
+        assert_eq!(power.motion.frame(), 2);
+        power.on_tick(17 * period + 12);
         assert_eq!(power.motion.frame(), 0, "after the last picture the first one again");
     }
 }
