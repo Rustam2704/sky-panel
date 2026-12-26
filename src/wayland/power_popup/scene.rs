@@ -34,7 +34,7 @@ const BUTTON_WIDTH: f64 = (INNER - (PER_ROW as f64 - 1.0) * BUTTONS_GAP) / PER_R
 /// row's place in the snapshot:
 /// the worker publishes a new snapshot at any time (a device added, removed, re-mapped), and a press, a confirmation and the command
 /// must stay with the screen or device that was pressed.
-pub enum Hit { Slider(String), Mode(Mode), Touchpad, Touchscreen(String), TurnOff, Cancel, Gear }
+pub enum Hit { Slider(String), Mode(Mode), InputLock, Touchpad, Touchscreen(String), TurnOff, Cancel, Gear }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
@@ -101,6 +101,11 @@ pub fn inputs(snap: &PowerSnapshot) -> Vec<(Hit, bool)> {
         .chain(snap.touchscreens.iter().map(|t| (Hit::Touchscreen(t.device.clone()), t.on))).collect()
 }
 
+/// All switches in the menu's order.
+pub fn switches(snap: &PowerSnapshot) -> Vec<(Hit, bool)> {
+    snap.input_lock.map(|on| (Hit::InputLock, on)).into_iter().chain(inputs(snap)).collect()
+}
+
 /// The screen a display or a touchscreen belongs to: its connector, its role and its description.
 struct Screen<'a> { connector: &'a str, role: Role, description: &'a str }
 
@@ -150,6 +155,10 @@ fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons:
 /// ScreenPad on a machine that has its backlight), a monitor by the description the compositor gives it; a touchscreen mapped to
 /// no screen the compositor lists is named by its output or its device. With one touchscreen the plain name says it all.
 fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String, Role)], s: &Strings) -> (String, RowIcon) {
+    if *hit == Hit::InputLock {
+        let icon = RowIcon { chosen: view.icons.get(&Slot::InputLock.key()).cloned(), auto: Glyph::InputLock, badge: None, off: false };
+        return (s.t("power.input_lock").to_string(), icon);
+    }
     let Hit::Touchscreen(device) = hit else {
         let icon = RowIcon { chosen: view.icons.get(&Slot::Touchpad.key()).cloned(), auto: Glyph::Touchpad, badge: None, off: false };
         return (s.t("power.touchpad").to_string(), icon);
@@ -266,7 +275,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         focus.push(hit);
     }
     y += STATE_BUTTON;
-    let present = inputs(snap);
+    let present = switches(snap);
     if !present.is_empty() {
         if let Some(asked) = &view.warning {
             y += GROUP;

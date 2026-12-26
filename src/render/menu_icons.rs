@@ -17,6 +17,7 @@ pub enum Glyph {
     Lower,
     Laptop,
     Monitor,
+    InputLock,
     Touchpad,
     KeySounds,
     EchoCancel,
@@ -57,7 +58,7 @@ impl Glyph {
         match self { Glyph::Upper | Glyph::Laptop | Glyph::Monitor => 28, _ => 0 }
     }
 
-    pub const ALL: [Glyph; 24] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot, Glyph::Turbo, Glyph::Balance, Glyph::Eco, Glyph::Auto, Glyph::Mixer, Glyph::Place, Glyph::Browser, Glyph::SkyStyle, Glyph::Sync, Glyph::Globe, Glyph::Calendar, Glyph::GlassTurbo, Glyph::GlassBalance, Glyph::GlassEco, Glyph::GlassAuto];
+    pub const ALL: [Glyph; 25] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::InputLock, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot, Glyph::Turbo, Glyph::Balance, Glyph::Eco, Glyph::Auto, Glyph::Mixer, Glyph::Place, Glyph::Browser, Glyph::SkyStyle, Glyph::Sync, Glyph::Globe, Glyph::Calendar, Glyph::GlassTurbo, Glyph::GlassBalance, Glyph::GlassEco, Glyph::GlassAuto];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -65,6 +66,7 @@ impl Glyph {
             Glyph::Lower => "lower",
             Glyph::Laptop => "laptop",
             Glyph::Monitor => "monitor",
+            Glyph::InputLock => "input-lock",
             Glyph::Touchpad => "touchpad",
             Glyph::KeySounds => "key-sounds",
             Glyph::EchoCancel => "echo-cancel",
@@ -107,7 +109,7 @@ impl Glyph {
     /// the rows that are no screen. The others (the mixer, the weather's buttons, the clock menu's rows) name an action of their
     /// own menu and are no choice for another row.
     pub fn choices(slot: &Slot) -> Vec<Glyph> {
-        const ROWS: [Glyph; 9] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot];
+        const ROWS: [Glyph; 10] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::InputLock, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot];
         match slot {
             Slot::Mode(mode) => Glyph::of_mode(*mode).to_vec(),
             Slot::Screen(_) => ROWS.into_iter().filter(|g| g.is_screen()).collect(),
@@ -129,6 +131,7 @@ impl Glyph {
             Glyph::Lower => include_str!("menu_icons/lower.svg"),
             Glyph::Laptop => include_str!("menu_icons/laptop.svg"),
             Glyph::Monitor => include_str!("menu_icons/monitor.svg"),
+            Glyph::InputLock => include_str!("menu_icons/input-lock.svg"),
             Glyph::Touchpad => include_str!("menu_icons/touchpad.svg"),
             Glyph::KeySounds => include_str!("menu_icons/key-sounds.svg"),
             Glyph::EchoCancel => include_str!("menu_icons/echo-cancel.svg"),
@@ -298,6 +301,7 @@ pub fn wifi_signal(bars: u8, lit: [u8; 3], pal: &Palette, px: u32) -> Option<Pix
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slot {
     Screen(String),
+    InputLock,
     Touchpad,
     KeySounds,
     EchoCancel,
@@ -311,6 +315,7 @@ impl Slot {
     pub fn key(&self) -> String {
         match self {
             Slot::Screen(connector) => format!("screen:{connector}"),
+            Slot::InputLock => "input_lock".into(),
             Slot::Touchpad => "touchpad".into(),
             Slot::KeySounds => "key_sounds".into(),
             Slot::EchoCancel => "echo_cancel".into(),
@@ -322,6 +327,7 @@ impl Slot {
 
     pub fn from_key(key: &str) -> Option<Slot> {
         match key {
+            "input_lock" => Some(Slot::InputLock),
             "touchpad" => Some(Slot::Touchpad),
             "key_sounds" => Some(Slot::KeySounds),
             "echo_cancel" => Some(Slot::EchoCancel),
@@ -404,7 +410,7 @@ mod tests {
 
     #[test]
     fn slots_round_trip() {
-        for s in [Slot::Screen("eDP-1".into()), Slot::Touchpad, Slot::KeySounds, Slot::EchoCancel, Slot::Airplane, Slot::Hotspot] {
+        for s in [Slot::Screen("eDP-1".into()), Slot::InputLock, Slot::Touchpad, Slot::KeySounds, Slot::EchoCancel, Slot::Airplane, Slot::Hotspot] {
             assert_eq!(Slot::from_key(&s.key()), Some(s));
         }
         assert_eq!(Slot::from_key("screen:"), None);

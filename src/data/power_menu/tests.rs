@@ -16,6 +16,8 @@ struct Fake {
     writes: Mutex<Vec<Mode>>,
     brightness: Mutex<Vec<(String, i32)>>,
     input_writes: Mutex<Vec<(String, bool)>>,
+    input_lock: Mutex<Option<bool>>,
+    lock_requests: Mutex<Vec<bool>>,
     displays: Mutex<Vec<Display>>,
     devices: Mutex<Vec<InputDevice>>,
     /// Holds the next `apply_mode` until the test sends.
@@ -61,6 +63,8 @@ impl PowerBus for Fake {
         if self.blind.load(Ordering::SeqCst) { return Err("blind".into()); }
         Ok(self.devices.lock().unwrap().clone())
     }
+    fn input_lock(&self) -> Result<Option<bool>, String> { Ok(*self.input_lock.lock().unwrap()) }
+    fn request_input_lock(&self, on: bool) -> Result<(), String> { self.lock_requests.lock().unwrap().push(on); Ok(()) }
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
         if self.refuse.load(Ordering::SeqCst) { return Err("refused".into()); }
         self.brightness.lock().unwrap().push((display.into(), raw)); Ok(())
@@ -91,6 +95,22 @@ fn device(name: &str, touchpad: bool, touchscreen: bool, enabled: bool) -> Input
 }
 fn screen(name: &str, output: &str, enabled: bool) -> InputDevice {
     InputDevice { output: output.into(), ..device(name, false, true, enabled) }
+}
+
+#[test]
+fn input_lock_request_waits_for_the_bus_state() {
+    let bus = Arc::new(Fake::default());
+    *bus.input_lock.lock().unwrap() = Some(false);
+    let (tx, _) = mpsc::channel();
+    let mut worker = Worker::new(bus.clone(), tx, Arc::new(Mutex::new(PowerSnapshot::default())), Box::new(|| {}));
+    worker.read_devices();
+    assert_eq!(worker.snapshot.input_lock, Some(false));
+    worker.command(PowerCommand::SetInputLock(true));
+    assert_eq!(*bus.lock_requests.lock().unwrap(), [true]);
+    assert_eq!(worker.snapshot.input_lock, Some(false));
+    *bus.input_lock.lock().unwrap() = Some(true);
+    worker.handle(Message::Event(Change::Inputs));
+    assert_eq!(worker.snapshot.input_lock, Some(true));
 }
 
 fn lit(name: &str, brightness: i32, max: i32) -> Display { Display { name: name.into(), label: name.into(), internal: true, brightness, max } }

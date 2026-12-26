@@ -128,6 +128,7 @@ pub struct PowerSnapshot {
     pub active: Option<Mode>,
     pub mode_busy: bool,
     pub mode_failed: bool,
+    pub input_lock: Option<bool>,
     pub touchpad: Option<bool>,
     /// One switch per touchscreen (owner 16.12: the UX582 has two, the main screen's and the ScreenPad's), main screens first.
     pub touchscreens: Vec<Touchscreen>,
@@ -147,7 +148,7 @@ pub enum PowerCommand {
     /// Every screen brighter or darker by so many percent, from what it is now (the wheel over the bar's battery). `lift`: the
     /// display that dims the picture of another one in software and has no slider: it goes to its maximum instead.
     StepBrightness { percent: i32, lift: Option<String> },
-    SetMode(Mode), SetTouchpad(bool), SetTouchscreen { device: String, on: bool } }
+    SetMode(Mode), SetInputLock(bool), SetTouchpad(bool), SetTouchscreen { device: String, on: bool } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool, pub output: String }
@@ -167,6 +168,8 @@ pub trait PowerBus: Send + Sync {
     fn battery(&self) -> Result<Option<Battery>, String>;
     fn displays(&self) -> Result<Vec<Display>, String>;
     fn input_devices(&self) -> Result<Vec<InputDevice>, String>;
+    fn input_lock(&self) -> Result<Option<bool>, String>;
+    fn request_input_lock(&self, on: bool) -> Result<(), String>;
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String>;
     fn set_input_enabled(&self, device: &str, enabled: bool) -> Result<(), String>;
     /// Arms every watch before it returns (a change made after the return is seen) and forwards the changes from threads of
@@ -179,7 +182,7 @@ pub trait PowerBus: Send + Sync {
 /// arrival, and the first opening was 443 px tall instead of 666 — the old build closed it at once); the values are read
 /// only while it is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change { Layout, Values }
+pub enum Change { Layout, Values, Inputs }
 
 pub struct PowerHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>> }
 
@@ -358,6 +361,7 @@ impl Worker {
             self.snapshot.touchscreens = touchscreens(&devices);
             self.devices = devices;
         }
+        if let Some(input_lock) = self.read("input-lock", |bus| bus.input_lock()) { self.snapshot.input_lock = input_lock; }
     }
 
     fn read_visible(&mut self) {
@@ -378,6 +382,7 @@ impl Worker {
             Message::Visible(false) => self.visible = false,
             Message::Event(_) if self.visible => self.read_visible(),
             Message::Event(Change::Layout) => { self.read_displays(); self.read_devices(); }
+            Message::Event(Change::Inputs) => self.read_devices(),
             // the bar's battery shows the profile in force while the menu is closed; a pick under way reads it with its reply
             Message::Event(Change::Values) => { if !self.snapshot.mode_busy { self.read_mode(); } }
             Message::Command(command) => self.command(command),
@@ -434,6 +439,9 @@ impl Worker {
             PowerCommand::SetTouchpad(on) => {
                 let names = self.devices.iter().filter(|d| d.touchpad).map(|d| d.name.clone()).collect();
                 self.set_inputs(names, on);
+            }
+            PowerCommand::SetInputLock(on) => {
+                if let Err(error) = self.bus.request_input_lock(on) { self.warn("set-input", &error); }
             }
             PowerCommand::SetTouchscreen { device, on } => {
                 let names = self.devices.iter().filter(|d| d.touchscreen && d.name == device).map(|d| d.name.clone()).collect();
@@ -515,6 +523,8 @@ mod event_tests {
         fn battery(&self) -> Result<Option<Battery>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().0.clone()) }
         fn displays(&self) -> Result<Vec<Display>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
         fn input_devices(&self) -> Result<Vec<InputDevice>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
+        fn input_lock(&self) -> Result<Option<bool>, String> { Ok(None) }
+        fn request_input_lock(&self, _: bool) -> Result<(), String> { Ok(()) }
         fn set_brightness(&self, _: &str, _: i32) -> Result<(), String> { Ok(()) }
         fn set_input_enabled(&self, _: &str, _: bool) -> Result<(), String> { Ok(()) }
         fn subscribe(&self, _: mpsc::Sender<Change>) -> Result<(), String> { Ok(()) }

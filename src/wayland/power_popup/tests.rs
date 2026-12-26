@@ -92,6 +92,40 @@ fn layout_and_names() {
     assert_eq!(menu(1, None).scene().height, 216, "the touchpad alone still has its row");
 }
 
+#[test]
+fn input_lock_stands_before_touchpad_and_follows_the_state() {
+    let mut menu = menu(1, Some(true));
+    let without = menu.scene();
+    assert_eq!(without.rect(&Hit::InputLock), None);
+    assert_eq!(without.rect(&Hit::Touchpad), Some((16.0, 160.0, 96.0, 40.0)));
+    menu.snapshot.input_lock = Some(false);
+    let unlocked = menu.scene();
+    assert_eq!(unlocked.rect(&Hit::InputLock), Some((16.0, 160.0, 96.0, 40.0)));
+    assert_eq!(unlocked.rect(&Hit::Touchpad), Some((120.0, 160.0, 96.0, 40.0)));
+    let item = unlocked.items.iter().find(|item| item.hit == Some(Hit::InputLock)).expect("lock button");
+    assert!(matches!(&item.draw, scene::Draw::Switch { on: false, icon } if icon.auto == Glyph::InputLock));
+    assert_eq!(unlocked.hint(&Hit::InputLock).expect("hint").title, menu.strings.t("power.input_lock"));
+    menu.snapshot.input_lock = Some(true);
+    let locked = menu.scene();
+    assert!(matches!(locked.items.iter().find(|item| item.hit == Some(Hit::InputLock)).map(|item| &item.draw), Some(scene::Draw::Switch { on: true, .. })));
+}
+
+#[test]
+fn input_lock_press_requests_the_other_state_without_a_warning() {
+    let mut menu = menu(1, Some(true));
+    assert!(scene::inputs(&menu.snapshot).iter().all(|(hit, _)| *hit != Hit::InputLock));
+    menu.snapshot.input_lock = Some(false);
+    click(&mut menu, Hit::InputLock);
+    assert_eq!(menu.sent, [PowerCommand::SetInputLock(true)]);
+    assert_eq!(menu.snapshot.input_lock, Some(false));
+    assert_eq!(menu.warning, None);
+    menu.snapshot.input_lock = Some(true);
+    click(&mut menu, Hit::InputLock);
+    assert_eq!(menu.sent, [PowerCommand::SetInputLock(true), PowerCommand::SetInputLock(false)]);
+    assert_eq!(menu.snapshot.input_lock, Some(true));
+    assert_eq!(menu.warning, None);
+}
+
 // owner 16.12: the charge is the one big value of the menu, the state and the health are its caption
 #[test]
 fn the_header_is_the_charge() {
@@ -451,7 +485,11 @@ fn gallery() {
     let mut warning = menu(1, Some(false));
     warning.snapshot.battery = battery(BatteryStatus::Discharging);
     warning.warning = Some(Hit::Touchpad);
-    for (name, menu) in [("on-battery", &mut on_battery), ("charging", &mut charging), ("owner-screens", &mut owner), ("icons-custom", &mut custom), ("warning", &mut warning)] {
+    let mut input_lock_off = menu(1, Some(true));
+    input_lock_off.snapshot.input_lock = Some(false);
+    let mut input_lock_on = menu(1, Some(true));
+    input_lock_on.snapshot.input_lock = Some(true);
+    for (name, menu) in [("on-battery", &mut on_battery), ("charging", &mut charging), ("owner-screens", &mut owner), ("icons-custom", &mut custom), ("warning", &mut warning), ("input-lock-off", &mut input_lock_off), ("input-lock-on", &mut input_lock_on)] {
         menu.strings = strings.clone();
         menu.size(&mut ui);
         gallery::save(menu.render(&mut ui, gallery::DPR), "power", name);
@@ -480,6 +518,8 @@ impl crate::data::power_menu::PowerBus for Refusing {
     fn input_devices(&self) -> Result<Vec<crate::data::power_menu::InputDevice>, String> {
         Ok(vec![crate::data::power_menu::InputDevice { name: "p1".into(), touchpad: true, touchscreen: false, enabled: true, output: String::new() }])
     }
+    fn input_lock(&self) -> Result<Option<bool>, String> { Ok(None) }
+    fn request_input_lock(&self, _: bool) -> Result<(), String> { Ok(()) }
     fn set_brightness(&self, _: &str, _: i32) -> Result<(), String> { Err("refused".into()) }
     fn set_input_enabled(&self, _: &str, _: bool) -> Result<(), String> { Err("refused".into()) }
     fn subscribe(&self, _: std::sync::mpsc::Sender<crate::data::power_menu::Change>) -> Result<(), String> { Ok(()) }

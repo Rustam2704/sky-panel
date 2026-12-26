@@ -497,7 +497,7 @@ pub fn menu_icon_slots(kind: &str, screens: &[ScreenEntry], screenpad: bool) -> 
                 let label = crate::data::screens::name_key(*role, screenpad).map_or_else(|| SlotName::Plain(description.clone()), SlotName::Key);
                 (Slot::Screen(name.clone()).key(), label)
             })
-            .chain([(Slot::Touchpad.key(), SlotName::Key("power.touchpad"))])
+            .chain([(Slot::InputLock.key(), SlotName::Key("power.input_lock")), (Slot::Touchpad.key(), SlotName::Key("power.touchpad"))])
             .chain(crate::wayland::power_popup::MODES.into_iter().map(|(mode, title, _)| (Slot::Mode(mode).key(), SlotName::Plain(title.to_string()))))
             .collect(),
         "audio" => vec![(Slot::KeySounds.key(), SlotName::Key("audio.keysound")), (Slot::EchoCancel.key(), SlotName::Key("audio.echo"))],
@@ -518,6 +518,7 @@ pub fn auto_glyph(slot: &str, screens: &[ScreenEntry]) -> crate::render::menu_ic
             _ => Glyph::Monitor,
         },
         Some(Slot::Mode(mode)) => Glyph::of_mode(mode)[0],
+        Some(Slot::InputLock) => Glyph::InputLock,
         Some(Slot::Touchpad) | None => Glyph::Touchpad,
         Some(Slot::KeySounds) => Glyph::KeySounds,
         Some(Slot::EchoCancel) => Glyph::EchoCancel,
@@ -705,6 +706,7 @@ mod tests {
                 ("screen:DP-2".to_string(), SlotName::Plain("Dell (DP-2)".into())),
                 ("screen:eDP-1".to_string(), SlotName::Key("power.screen.main")),
                 ("screen:DP-1".to_string(), SlotName::Key("power.screen.screenpad")),
+                ("input_lock".to_string(), SlotName::Key("power.input_lock")),
                 ("touchpad".to_string(), SlotName::Key("power.touchpad")),
                 ("mode:performance".to_string(), SlotName::Plain("Turbo".into())),
                 ("mode:balanced".to_string(), SlotName::Plain("Balance".into())),
@@ -718,7 +720,7 @@ mod tests {
         assert_eq!(Glyph::choices(&Slot::Mode(crate::data::power_menu::Mode::PowerSaver)), [Glyph::GlassEco, Glyph::Eco]);
         assert!(Glyph::choices(&Slot::Touchpad).iter().all(|g| !g.is_screen() && !g.is_painted()));
         assert_eq!(menu_icon_slots("battery", &screens, false)[2].1, SlotName::Key("power.screen.lower"));
-        assert_eq!(menu_icon_slots("battery", &[], false).first(), Some(&("touchpad".to_string(), SlotName::Key("power.touchpad"))));
+        assert_eq!(menu_icon_slots("battery", &[], false).first(), Some(&("input_lock".to_string(), SlotName::Key("power.input_lock"))));
     }
 
     #[test]

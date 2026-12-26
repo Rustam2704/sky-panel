@@ -2,7 +2,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::Value;
 use super::{OWN_PREFIX, Battery, BatteryStatus, Change, Display, InputDevice, Mode, PowerBus, Profile};
@@ -32,12 +33,17 @@ const TLP_CONFIG: &str = "/run/tlp/run.conf";
 /// Present while a profile picked by hand is held (`tlp-func-base`: `MANUALMODEFILE`): `tlp ac` / `tlp bat` write it, `tlp start`
 /// and a profile's own word remove it. Only its presence matters: the profile is in [`TLP_STATE`], which TLP writes after it once it has its lock.
 const TLP_MANUAL: &str = "/run/tlp/manual_mode";
+const INPUT_LOCK: &str = "sky-input-lock";
+const INPUT_LOCK_REQUEST: &str = "sky-input-lock-request";
 fn err(error: impl std::fmt::Display) -> String { error.to_string() }
 
-pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>>, system: OnceLock<Mutex<Option<Connection>>> }
+pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>>, system: OnceLock<Mutex<Option<Connection>>>, runtime_dir: Option<PathBuf>, input_watch_failed: Arc<AtomicBool> }
 impl SystemPowerBus {
     /// Defer connection until the worker calls a method.
-    pub fn new() -> Self { Self { connection: OnceLock::new(), system: OnceLock::new() } }
+    pub fn new() -> Self { Self::with_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)) }
+    fn with_runtime_dir(runtime_dir: Option<PathBuf>) -> Self {
+        Self { connection: OnceLock::new(), system: OnceLock::new(), runtime_dir, input_watch_failed: Arc::new(AtomicBool::new(false)) }
+    }
     fn connection(&self) -> Result<Connection, String> {
         let lock = self.connection.get_or_init(|| Mutex::new(None));
         let mut connection = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -204,6 +210,21 @@ impl PowerBus for SystemPowerBus {
         }
         Ok(devices)
     }
+    fn input_lock(&self) -> Result<Option<bool>, String> {
+        if self.input_watch_failed.load(Ordering::Relaxed) { return Ok(None); }
+        let Some(dir) = &self.runtime_dir else { return Ok(None); };
+        match fs::read_to_string(dir.join(INPUT_LOCK)) {
+            Ok(text) => Ok(match text.trim() { "on" => Some(true), "off" => Some(false), _ => None }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(err(error)),
+        }
+    }
+    fn request_input_lock(&self, on: bool) -> Result<(), String> {
+        let dir = self.runtime_dir.as_ref().ok_or_else(|| "XDG_RUNTIME_DIR is unset".to_string())?;
+        let temporary = dir.join(format!("{INPUT_LOCK_REQUEST}.{}.tmp", std::process::id()));
+        fs::write(&temporary, if on { "on\n" } else { "off\n" }).map_err(err)?;
+        fs::rename(&temporary, dir.join(INPUT_LOCK_REQUEST)).map_err(err)
+    }
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
         if let Some(name) = own_name(display) { return self.set_own_backlight(name, raw); }
         let connection = self.connection()?;
@@ -228,6 +249,28 @@ impl PowerBus for SystemPowerBus {
                 });
             }
             Err(error) => crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]),
+        }
+        let watch = self.runtime_dir.as_ref().ok_or_else(|| "XDG_RUNTIME_DIR is unset".to_string())
+            .and_then(|dir| {
+                if !dir.is_dir() { return Err(format!("{} is not a directory", dir.display())); }
+                FileWatch::new(&dir.join(INPUT_LOCK))
+            });
+        match watch {
+            Ok(watch) => {
+                let sender = events.clone();
+                let failed = Arc::clone(&self.input_watch_failed);
+                std::thread::spawn(move || {
+                    if let Err(error) = watch.run(&sender, Change::Inputs) {
+                        failed.store(true, Ordering::Relaxed);
+                        let _ = sender.send(Change::Inputs);
+                        crate::log::warn("power-menu", &[("what", "input-lock-watch"), ("error", &error)]);
+                    }
+                });
+            }
+            Err(error) => {
+                self.input_watch_failed.store(true, Ordering::Relaxed);
+                crate::log::warn("power-menu", &[("what", "input-lock-watch"), ("error", &error)]);
+            }
         }
         let connection = self.connection()?;
         // Root, device and owner signals invalidate the corresponding snapshot facts.
@@ -379,6 +422,42 @@ mod tlp_watch_tests {
         rx.recv_timeout(Duration::from_secs(3)).expect("the directory's arrival");
         std::fs::write(&file, "2 0\n").unwrap();
         rx.recv_timeout(Duration::from_secs(3)).expect("the write of the file");
+    }
+}
+
+#[cfg(test)]
+mod input_lock_tests {
+    use super::{FileWatch, PowerBus, SystemPowerBus, INPUT_LOCK, INPUT_LOCK_REQUEST};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn state_and_request_use_the_runtime_directory() {
+        let dir = crate::scratch::ScratchDir::new("input-lock-state");
+        let bus = SystemPowerBus::with_runtime_dir(Some(dir.path().to_path_buf()));
+        assert_eq!(bus.input_lock().unwrap(), None);
+        std::fs::write(dir.join(INPUT_LOCK), "on\n").unwrap();
+        assert_eq!(bus.input_lock().unwrap(), Some(true));
+        std::fs::write(dir.join(INPUT_LOCK), " off ").unwrap();
+        assert_eq!(bus.input_lock().unwrap(), Some(false));
+        std::fs::write(dir.join(INPUT_LOCK), "maybe").unwrap();
+        assert_eq!(bus.input_lock().unwrap(), None);
+        std::fs::remove_file(dir.join(INPUT_LOCK)).unwrap();
+        bus.request_input_lock(true).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(INPUT_LOCK_REQUEST)).unwrap(), "on\n");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [INPUT_LOCK_REQUEST]);
+    }
+
+    #[test]
+    fn renamed_state_is_a_watch_event() {
+        let dir = crate::scratch::ScratchDir::new("input-lock-watch");
+        let watch = FileWatch::new(&dir.join(INPUT_LOCK)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || watch.run(&tx, ()));
+        std::fs::write(dir.join("state.tmp"), "on\n").unwrap();
+        std::fs::rename(dir.join("state.tmp"), dir.join(INPUT_LOCK)).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).expect("renamed state");
     }
 }
 
