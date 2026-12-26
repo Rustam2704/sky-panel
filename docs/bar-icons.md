@@ -49,6 +49,7 @@ sky-panel icons rules [<item>]   # the table below, from the program you have
 | `animate` | | the states that move, see below |
 | `number` | | `battery`: `"inside"` = the percent stands in the picture, not beside it |
 | `bolt_height` | | `battery`: the height of `bolt.png`; without it the height of the set |
+| `cable_number` | | `wifi`: where the ping's number stands on `cable`, `[x, y]` as parts of its width and height; without it no number is written there |
 | `letters` | | `layout`: `true` = the code of the language is written over the picture |
 | `halves` | | `gpu`: `false` = with two cards the picture is not cut into two halves and shows the busier one |
 
@@ -58,7 +59,8 @@ Any other field is refused.
 
 - PNG with transparency. A side is at most 2048 px; three to five times the size on the bar is enough.
 - A state is a file with its name: `full.png`, `mute.png`. A `.png` with any other name is refused, so that a misspelt one is not lost.
-- Pictures that stand in one place have one size: all levels, `full`, `empty`, `charging`, `mute`; `mic`, `mic-mute`, `mic-live`; the frames
+- Pictures that stand in one place have one size: all levels, `full`, `empty`, `charging`, `mute`; `mic`, `mic-mute`, `mic-live`;
+  `cable`, `cable-gem`, `cable-down`; the frames
   of one state. Draw a character in the middle of the canvas, not in the middle of its shadow.
 
 ## Movement
@@ -68,7 +70,7 @@ A state moves only if `animate` names it: `"animate": {"<state>": {"frames": 8, 
 
 - `frames`: 2 to 32. `ms`: how long one frame stands, 40 to 2000 (80 without it). After the last frame comes the first.
 - A state moves as long as it lasts: `lit` while the pointer is over the button, `charging` while the battery is on the charger,
-  `mic-live` while a program records. It begins at its first frame each time.
+  `mic-live` while a program records, `cable-down` while the internet does not answer. It begins at its first frame each time.
 - The main picture `full` moves while the pointer is over the item. `"when": "always"` lets it move all the time; the bar is then drawn
   again for every frame, which costs battery.
 - Which states can move is in the table. The levels of `steps` and `tiers` cannot.
@@ -103,16 +105,24 @@ wifi
     full      needed, can move  the whole picture
     empty                       what is seen above the level (without it: `full`, dark and grey)
     cable                       the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)
+    cable-gem                   the part of `cable` that tells the ping: grey, painted in the colour of a slow or a bad ping over `cable` (needs `cable`)
+    cable-down can move          the cable is in and the internet does not answer (needs `cable`; without it: `cable`, dark and grey)
     preview                     what the settings window shows (without it: the main picture)
   "how": "bands" - a grey picture, painted in the four colours of a load, a quarter of the height each
     full      needed, can move  the whole picture, grey
     cable                       the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)
+    cable-gem                   the part of `cable` that tells the ping: grey, painted in the colour of a slow or a bad ping over `cable` (needs `cable`)
+    cable-down can move          the cable is in and the internet does not answer (needs `cable`; without it: `cable`, dark and grey)
     preview                     what the settings window shows (without it: the main picture)
   "how": "steps" - a picture for each level: 1.png (lowest), 2.png, ... (2 to 16)
     cable                       the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)
+    cable-gem                   the part of `cable` that tells the ping: grey, painted in the colour of a slow or a bad ping over `cable` (needs `cable`)
+    cable-down can move          the cable is in and the internet does not answer (needs `cable`; without it: `cable`, dark and grey)
     preview                     what the settings window shows (without it: the main picture)
   "how": "tiers" - one picture in other colours: 1.png (lowest level), 2.png, ... (2 to 16), seen up to the level
     cable                       the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)
+    cable-gem                   the part of `cable` that tells the ping: grey, painted in the colour of a slow or a bad ping over `cable` (needs `cable`)
+    cable-down can move          the cable is in and the internet does not answer (needs `cable`; without it: `cable`, dark and grey)
     preview                     what the settings window shows (without it: the main picture)
 cpu
   "how": "fill" - the picture is seen up to the level, over the empty one

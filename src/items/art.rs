@@ -161,10 +161,14 @@ pub enum Show {
     Charging(f64),
     Muted,
     /// the wired connection, no level at all
-    Cable,
+    Cable(Wire),
     /// nothing is known, or there is nothing to show
     None,
 }
+
+/// What the wired connection tells about the internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire { Good, Slow, Bad, Down }
 
 /// A picture that fills with a level.
 pub struct LevelArt {
@@ -185,6 +189,9 @@ pub struct LevelArt {
     /// a program records now
     pub mic_live: Option<Reel>,
     cable: Option<Pixmap>,
+    cable_gem: Option<Pixmap>,
+    cable_down: Option<Reel>,
+    pub cable_number: Option<(f64, f64)>,
     /// the picture can be cut into a left and a right half that show two levels
     pub halves: bool,
     /// the rows of the picture that are not empty, as parts of its height: a level counts from the lowest to the highest of them
@@ -242,6 +249,9 @@ impl LevelArt {
         art.mic = maybe("mic.png")?.zip(maybe("mic-mute.png")?).map(|(a, b)| [a, b]);
         art.mic_live = Reel::of(folder, spec, "mic-live")?;
         art.cable = maybe("cable.png")?;
+        art.cable_gem = maybe("cable-gem.png")?;
+        art.cable_down = Reel::of(folder, spec, "cable-down")?;
+        art.cable_number = spec.cable_number.map(|[x, y]| (x, y));
         art.bolt = maybe("bolt.png")?.map(|picture| Bolt { ink: ink(&picture), height: spec.bolt_height.unwrap_or(spec.height), picture });
         Ok(art)
     }
@@ -273,6 +283,9 @@ impl LevelArt {
             mic: None,
             mic_live: None,
             cable: None,
+            cable_gem: None,
+            cable_down: None,
+            cable_number: None,
             halves: spec.halves.unwrap_or(true),
             ink,
             bright,
@@ -370,8 +383,9 @@ impl LevelArt {
     pub fn moves(&self, show: Show, hover: bool) -> Option<Moves> {
         match (show, &self.charging) {
             (Show::Charging(_), Some(charging)) => charging.moves(),
+            (Show::Cable(Wire::Down), _) => self.cable_down.as_ref().and_then(Reel::moves),
             (Show::Level(_) | Show::Halves(..) | Show::Charging(_), _) => self.moves.filter(|_| hover || self.always),
-            (Show::Muted | Show::Cable | Show::None, _) => None,
+            (Show::Muted | Show::Cable(_) | Show::None, _) => None,
         }
     }
 
@@ -379,7 +393,23 @@ impl LevelArt {
     pub fn drawn(&self, show: Show, frame: usize, colours: &GpuColors, w: u32, h: u32) -> Option<Pixmap> {
         match (self.seen(show), &self.mute, &self.charging) {
             (Show::Muted, Some(mute), _) => sized(mute, w, h),
-            (Show::Cable, ..) => sized(self.cable.as_ref()?, w, h),
+            (Show::Cable(wire), ..) => {
+                let cable = self.cable.as_ref()?;
+                match wire {
+                    Wire::Good => sized(cable, w, h),
+                    Wire::Slow | Wire::Bad => {
+                        let base = sized(cable, w, h)?;
+                        let Some(gem) = &self.cable_gem else { return Some(base) };
+                        let Rgb(r, g, b) = colours.bands[if wire == Wire::Slow { 1 } else { 0 }];
+                        let gem = tinted(&sized(gem, w, h)?, [r, g, b]);
+                        under(&gem, &base, (0, 0))
+                    }
+                    Wire::Down => match &self.cable_down {
+                        Some(down) => sized(down.at(frame), w, h),
+                        None => Some(unlit(&sized(cable, w, h)?)),
+                    },
+                }
+            }
             (Show::Charging(_), _, Some(charging)) => sized(charging.at(frame), w, h),
             (Show::Level(v) | Show::Charging(v), ..) => self.at(v, frame, colours, w, h),
             (Show::Muted | Show::None, ..) => self.at(0.0, 0, colours, w, h),
@@ -720,9 +750,50 @@ mod tests {
         shelf.put("wifi", "mana", r#"{"how":"fill","height":60}"#, &[vessel.clone(), ("cable.png", plain(10, 40, [200, 0, 0, 255]))]);
         let mana = shelf.level("wifi", "mana");
         assert_eq!((mana.natural().w, mana.cable().map(|p| (p.w, p.h))), (60.0, Some((15.0, 60.0))));
-        assert_eq!(row(&mana.drawn(Show::Cable, 0, &COLOURS, 15, 60).expect("p"), 0), [200, 0, 0], "whole: it is no level");
+        assert_eq!(row(&mana.drawn(Show::Cable(Wire::Good), 0, &COLOURS, 15, 60).expect("p"), 0), [200, 0, 0], "whole: it is no level");
         shelf.put("wifi", "plain", r#"{"how":"fill"}"#, &[vessel]);
         assert!(shelf.level("wifi", "plain").cable().is_none());
+    }
+
+    #[test]
+    fn the_cable_gem_tells_ping_and_the_down_picture_moves() {
+        let shelf = Shelf::new();
+        let mut gem = plain(4, 4, [0, 0, 0, 0]);
+        gem.data_mut().as_chunks_mut::<4>().0[5] = [158, 158, 158, 255];
+        shelf.put("wifi", "staff", r#"{"how":"fill","cable_number":[0.3,0.8],"animate":{"cable-down":{"frames":2,"ms":500}}}"#, &[
+            ("full.png", plain(8, 8, [0, 0, 200, 255])),
+            ("cable.png", plain(4, 4, [200, 0, 0, 255])),
+            ("cable-gem.png", gem),
+            ("cable-down-1.png", plain(4, 4, [10, 20, 30, 255])),
+            ("cable-down-2.png", plain(4, 4, [40, 50, 60, 255])),
+        ]);
+        let art = shelf.level("wifi", "staff");
+        let shown = |wire, frame| art.drawn(Show::Cable(wire), frame, &COLOURS, 4, 4).expect("cable");
+        let colour = |p: &Pixmap, at: usize| p.data().as_chunks::<4>().0[at][..3].to_vec();
+        let good = shown(Wire::Good, 0);
+        assert_eq!(colour(&good, 5), [200, 0, 0]);
+        assert_eq!(colour(&shown(Wire::Slow, 0), 5), [0, 200, 0]);
+        assert_eq!(colour(&shown(Wire::Bad, 0), 5), [0, 0, 200]);
+        for wire in [Wire::Slow, Wire::Bad] {
+            assert_eq!(colour(&shown(wire, 0), 0), [200, 0, 0]);
+        }
+        assert_eq!(colour(&shown(Wire::Down, 0), 0), [10, 20, 30]);
+        assert_eq!(colour(&shown(Wire::Down, 1), 0), [40, 50, 60]);
+        assert_eq!(art.moves(Show::Cable(Wire::Down), false), Some(Moves { frames: 2, ms: 500 }));
+        for wire in [Wire::Good, Wire::Slow, Wire::Bad] {
+            assert_eq!(art.moves(Show::Cable(wire), true), None);
+        }
+        assert_eq!(art.cable_number, Some((0.3, 0.8)));
+
+        shelf.put("wifi", "still", r#"{"how":"fill"}"#, &[
+            ("full.png", plain(8, 8, [0, 0, 200, 255])),
+            ("cable.png", plain(4, 4, [200, 0, 0, 255])),
+        ]);
+        let still = shelf.level("wifi", "still");
+        let down = still.drawn(Show::Cable(Wire::Down), 0, &COLOURS, 4, 4).expect("dark cable");
+        let px = colour(&down, 0);
+        assert!(px[0] == px[1] && px[1] == px[2] && px != colour(&good, 0));
+        assert_eq!(still.moves(Show::Cable(Wire::Down), false), None);
     }
 
     #[test]

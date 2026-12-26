@@ -108,7 +108,11 @@ pub fn states(kind: &str, how: How) -> Vec<State> {
             free("mic-mute", "the microphone is off (needed with `mic`)"),
             moving(free("mic-live", "a program records now (without it: `mic` in red)")),
         ],
-        "wifi" => &[free("cable", "the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)")],
+        "wifi" => &[
+            free("cable", "the wired connection is in use, as high as the set and as wide as it is (without it: the drawn cable)"),
+            free("cable-gem", "the part of `cable` that tells the ping: grey, painted in the colour of a slow or a bad ping over `cable` (needs `cable`)"),
+            moving(free("cable-down", "the cable is in and the internet does not answer (needs `cable`; without it: `cable`, dark and grey)")),
+        ],
         _ => &[],
     };
     let preview = free("preview", "what the settings window shows (without it: the main picture)");
@@ -160,6 +164,9 @@ pub struct Spec {
     pub number: Option<Number>,
     #[serde(default)]
     pub bolt_height: Option<f64>,
+    /// the Wi-Fi item's
+    #[serde(default)]
+    pub cable_number: Option<[f64; 2]>,
     /// the layout's
     #[serde(default)]
     pub letters: Option<bool>,
@@ -293,6 +300,7 @@ impl Folder {
         for (field, given, of) in [
             ("number", spec.number.is_some(), "battery"),
             ("bolt_height", spec.bolt_height.is_some(), "battery"),
+            ("cable_number", spec.cable_number.is_some(), "wifi"),
             ("letters", spec.letters.is_some(), "layout"),
             ("halves", spec.halves.is_some(), "gpu"),
         ] {
@@ -303,6 +311,14 @@ impl Folder {
         for (field, height) in [("height", Some(spec.height)), ("bolt_height", spec.bolt_height)] {
             if height.is_some_and(|h| !HEIGHT.contains(&h)) {
                 wrong.push(format!("icon.json: \"{field}\" is from {} to {} (60 = the whole bar)", HEIGHT.start(), HEIGHT.end()));
+            }
+        }
+        if let Some([x, y]) = spec.cable_number {
+            if kind == "wifi" && !self.has("cable.png") {
+                wrong.push("icon.json: \"cable_number\" needs `cable`".into());
+            }
+            if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                wrong.push("icon.json: \"cable_number\" has x and y from 0 to 1".into());
             }
         }
         let states = states(kind, spec.how);
@@ -371,6 +387,12 @@ impl Folder {
         if has.contains(&"bolt") && has.contains(&"charging") {
             wrong.push("`charging` and `bolt` are two ways to show the charger: one of them".into());
         }
+        if both("cable-gem", "cable") {
+            wrong.push("`cable-gem` needs `cable`".into());
+        }
+        if both("cable-down", "cable") {
+            wrong.push("`cable-down` needs `cable`".into());
+        }
         // pictures that take each other's place have one size
         let mut sizes: BTreeMap<&str, (String, (u32, u32))> = BTreeMap::new();
         for name in there.intersection(&known) {
@@ -382,7 +404,8 @@ impl Folder {
                 wrong.push(format!("{name}: {} × {} px; a side is at most {} px", size.0, size.1, SIDE.end()));
             }
             let place = match name.as_str() {
-                "preview.png" | "bolt.png" | "rest.png" | "cable.png" => continue,
+                "preview.png" | "bolt.png" | "rest.png" => continue,
+                n if n == "cable.png" || n.starts_with("cable-") => "cable",
                 n if n.starts_with("mic") => "microphone",
                 _ => "picture",
             };
@@ -463,6 +486,23 @@ mod tests {
         assert_eq!(s.wrong("battery", "a", r#"{"for":"battery","how":"fill"}"#, &[("full.png", 8, 8), ("bolt.png", 3, 8), ("charging.png", 8, 8)]), ["`charging` and `bolt` are two ways to show the charger: one of them"]);
         std::fs::write(s.0.path().join("cpu/a/full.png"), "no picture").expect("file");
         assert!(Folder::of(s.0.path(), "cpu", "a").open().is_err());
+    }
+
+    #[test]
+    fn cable_states_have_their_own_size_and_number_place() {
+        let s = shelf();
+        let json = r#"{"for":"wifi","how":"fill","cable_number":[0.3,0.8],"animate":{"cable-down":{"frames":2,"ms":500}}}"#;
+        let pictures = [("full.png", 20, 20), ("cable.png", 10, 20), ("cable-gem.png", 10, 20), ("cable-down-1.png", 10, 20), ("cable-down-2.png", 10, 20)];
+        assert!(s.wrong("wifi", "staff", json, &pictures).is_empty(), "the cable has its own width");
+        let no_cable = [("full.png", 20, 20), ("cable-gem.png", 10, 20)];
+        assert!(s.wrong("wifi", "staff", r#"{"for":"wifi","how":"fill"}"#, &no_cable).iter().any(|e| e.contains("needs `cable`")));
+        let no_cable_down = [("full.png", 20, 20), ("cable-down.png", 10, 20)];
+        assert!(s.wrong("wifi", "staff", r#"{"for":"wifi","how":"fill"}"#, &no_cable_down).iter().any(|e| e.contains("needs `cable`")));
+        let different = [("full.png", 20, 20), ("cable.png", 10, 20), ("cable-gem.png", 11, 20)];
+        assert!(s.wrong("wifi", "staff", r#"{"for":"wifi","how":"fill"}"#, &different).iter().any(|e| e.contains("they stand in one place")));
+        assert!(s.wrong("wifi", "staff", r#"{"for":"wifi","how":"fill","cable_number":[1.5,0.8]}"#, &pictures[..2]).iter().any(|e| e.contains("from 0 to 1")));
+        assert!(s.wrong("audio", "staff", r#"{"for":"audio","how":"fill","cable_number":[0.3,0.8]}"#, &[("full.png", 20, 20)]).iter().any(|e| e.contains("only for `wifi`")));
+        assert!(s.wrong("wifi", "staff", r#"{"for":"wifi","how":"fill","cable_number":[0.3,0.8]}"#, &[("full.png", 20, 20)]).iter().any(|e| e.contains("needs `cable`")));
     }
 
     #[test]
