@@ -16,7 +16,7 @@ adapts pictures. The panel decides by what the set says about itself; it guesses
 - `$XDG_DATA_HOME` moves `~/.local/share` as usual.
 
 The set is then offered in the settings window (page «Icons», «Change…») under your own sets, or chosen with
-`sky-panel set item.<item>.picture=<name>`. A set that breaks a rule is listed there too, with what is wrong; it is never worn.
+`sky-panel set set item.<item>.picture=<name>`. A set that breaks a rule is listed there too, with what is wrong; it is never worn.
 
 ## Check it
 
