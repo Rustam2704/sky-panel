@@ -511,7 +511,12 @@ fn code_art(folder: &Folder, spec: &Spec) -> Result<CodeArt, String> {
 }
 
 fn button_art(folder: &Folder, spec: &Spec) -> Result<ButtonArt, String> {
-    Ok(ButtonArt { rest: folder.picture("rest.png")?, lit: Reel::of(folder, spec, "lit")?.ok_or("lit.png: not there")? })
+    // (`open` has refused a set without a state its item needs: a set without `lit` shows `rest` under the pointer too)
+    let lit = match Reel::of(folder, spec, "lit")? {
+        Some(lit) => lit,
+        None => Reel::of(folder, spec, "rest")?.ok_or("rest.png: not there")?,
+    };
+    Ok(ButtonArt { rest: folder.picture("rest.png")?, lit })
 }
 
 /// The chosen pictures of all items.
@@ -521,7 +526,7 @@ pub struct BarArt {
     /// the silhouette of the GPU item
     pub mask: Option<GpuMask>,
     pub codes: Option<Rc<CodeArt>>,
-    pub button: Option<Rc<ButtonArt>>,
+    buttons: BTreeMap<&'static str, Rc<ButtonArt>>,
 }
 
 impl BarArt {
@@ -541,7 +546,9 @@ impl BarArt {
         let spec = folder.open().map_err(|wrong| wrong.join("; "))?;
         match (kind, spec.how) {
             ("layout", How::Glass | How::Codes) => self.codes = Some(Rc::new(code_art(folder, &spec)?)),
-            ("power", How::Button) => self.button = Some(Rc::new(button_art(folder, &spec)?)),
+            ("apple" | "power", How::Button) => {
+                self.buttons.insert(kind, Rc::new(button_art(folder, &spec)?));
+            }
             ("gpu", How::Mask) => self.mask = Some(GpuMask::from_png(&folder.read("full.png")?).ok_or("full.png: no picture")?),
             ("battery" | "wifi" | "cpu" | "memory" | "gpu" | "audio", How::Fill | How::Bands | How::Steps | How::Tiers) => {
                 self.levels.insert(kind, Rc::new(LevelArt::load(folder, &spec)?));
@@ -550,6 +557,10 @@ impl BarArt {
             (_, how) => return Err(format!("`{}` is not for this item", how.word())),
         }
         Ok(())
+    }
+
+    pub fn button(&self, kind: &str) -> Option<&ButtonArt> {
+        self.buttons.get(kind).map(Rc::as_ref)
     }
 
     pub fn level(&self, kind: &str) -> Option<Rc<LevelArt>> {
@@ -834,13 +845,18 @@ mod tests {
         shelf.put("layout", "wrong", r#"{"how":"fill"}"#, &[("full.png", p.clone())]);
         shelf.put("layout", "broken", "{", &[]);
         shelf.put("layout", "half", r#"{"how":"codes"}"#, &[("EN.png", p.clone())]);
-        shelf.put("power", "star", r#"{"how":"button","animate":{"lit":{"frames":2}}}"#, &[("rest.png", p.clone()), ("lit-1.png", p.clone()), ("lit-2.png", p)]);
+        shelf.put("power", "star", r#"{"how":"button","animate":{"lit":{"frames":2}}}"#, &[("rest.png", p.clone()), ("lit-1.png", p.clone()), ("lit-2.png", p.clone())]);
+        shelf.put("apple", "skull", r#"{"how":"button"}"#, &[("rest.png", p)]);
         assert!(shelf.load("layout", "glass").codes.is_some());
         for id in ["wrong", "broken", "half", "gone"] {
             assert!(shelf.load("layout", id).codes.is_none(), "{id}");
         }
-        assert_eq!(shelf.load("power", "star").button.expect("star").lit.frames().len(), 2);
-        assert!(shelf.load("power", DRAWN).button.is_none());
+        assert_eq!(shelf.load("power", "star").button("power").expect("star").lit.frames().len(), 2);
+        assert!(shelf.load("power", DRAWN).button("power").is_none());
+        // the apple's one picture is seen under the pointer too
+        let skull = shelf.load("apple", "skull");
+        assert_eq!(skull.button("apple").expect("skull").lit.frames().len(), 1);
+        assert!(skull.button("power").is_none(), "a picture is worn by its own item");
     }
 
     #[test]

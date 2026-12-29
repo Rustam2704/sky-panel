@@ -15,7 +15,7 @@ use tiny_skia::Pixmap;
 include!(concat!(env!("OUT_DIR"), "/bar_art_files.rs"));
 
 /// The items that can wear a picture of the collection.
-pub const KINDS: [&str; 8] = ["battery", "wifi", "cpu", "memory", "gpu", "audio", "layout", "power"];
+pub const KINDS: [&str; 9] = ["apple", "battery", "wifi", "cpu", "memory", "gpu", "audio", "layout", "power"];
 
 /// The frames of one moving state, how long one of them stands (ms), the levels of `steps` and `tiers`, the side of a picture (px) and
 /// the height of a set (reference px; 60 = the whole bar).
@@ -67,7 +67,7 @@ pub fn looks(kind: &str) -> &'static [How] {
         "battery" | "wifi" | "cpu" | "memory" | "audio" => &[How::Fill, How::Bands, How::Steps, How::Tiers],
         "gpu" => &[How::Fill, How::Bands, How::Steps, How::Tiers, How::Mask],
         "layout" => &[How::Glass, How::Codes],
-        "power" => &[How::Button],
+        "apple" | "power" => &[How::Button],
         _ => &[],
     }
 }
@@ -95,6 +95,7 @@ pub fn states(kind: &str, how: How) -> Vec<State> {
         How::Mask => &[needed("full", "the silhouette")],
         How::Glass => &[needed("window", "the pane, grey")],
         How::Codes => &[needed("EN", "English"), needed("RU", "Russian"), needed("UA", "Ukrainian")],
+        How::Button if kind == "apple" => &[needed("rest", "at rest"), moving(free("lit", "under the pointer (without it: `rest`)"))],
         How::Button => &[needed("rest", "at rest"), moving(needed("lit", "under the pointer"))],
     };
     let more: &[State] = match kind {

@@ -280,6 +280,7 @@ impl Live {
             Some((live.sys_icons.as_ref()?.svg(kind, 75.0, &colors), kind.natural().w / kind.natural().h))
         };
         let (svg, shape) = match kind {
+            "apple" => (live.apple_svg.clone()?, 1.0),
             "battery" => {
                 let reading = BatteryReading { pct: 78, status: "Discharging".into(), plugged: false, health: None, ac_signature: String::new() };
                 let drawn = super::battery::render(&reading, live.battery_theme.as_ref()?, &mut live.glyphs_of(kind)?, live.dpi);
@@ -703,10 +704,18 @@ impl Live {
             return None;
         }
         let item: Box<dyn Item> = match eff.kind.as_str() {
-            "apple" => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
+            "apple" => match self.art.button("apple") {
+                // a picture of the collection is as high as the bar's other ones and stands in the middle of the slot
+                Some(art) => {
+                    let side = (60.0 / crate::layout::REF * eff.scale).min(slot.h);
+                    let room = IRect::covering(slot.x + (slot.w - side) / 2.0, slot.y + (slot.h - side) / 2.0, side, side, dpr);
+                    Box::new(PowerItem::worn("apple", room, art))
+                }
+                None => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
+            },
             "power" => {
                 let theme = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?;
-                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?).with_art(self.art.button.as_deref()))
+                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?).with_art(self.art.button("power")))
             }
             "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
             "launcher" => {

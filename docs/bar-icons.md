@@ -10,7 +10,7 @@ adapts pictures. The panel decides by what the set says about itself; it guesses
 ~/.local/share/sky-panel/bar/<item>/<name>/*.png
 ```
 
-- `<item>` is one of `battery`, `wifi`, `cpu`, `memory`, `gpu`, `audio`, `layout`, `power`. A set is made for one item: each of them has
+- `<item>` is one of `apple`, `battery`, `wifi`, `cpu`, `memory`, `gpu`, `audio`, `layout`, `power`. A set is made for one item: each of them has
   states of its own, so a set of the sound is refused in the folder of the memory.
 - `<name>` is made of `a-z`, `A-Z`, `0-9`, `-`, `_`. A set with the name of a built-in one (`art/bar` of this repository) stands in its place.
 - `$XDG_DATA_HOME` moves `~/.local/share` as usual.
@@ -80,6 +80,11 @@ A state moves only if `animate` names it: `"animate": {"<state>": {"frames": 8, 
 The output of `sky-panel icons rules` (a test holds this copy against the program):
 
 ```
+apple
+  "how": "button" - a button: at rest and under the pointer
+    rest      needed            at rest
+    lit       can move          under the pointer (without it: `rest`)
+    preview                     what the settings window shows (without it: the main picture)
 battery
   "how": "fill" - the picture is seen up to the level, over the empty one
     full      needed, can move  the whole picture

@@ -9,6 +9,9 @@
 //!
 //! Since 18.12.2026 (owner: no red at rest) the red disc is what the item shows under the pointer. At rest, and while its menu is open
 //! with the pointer elsewhere, it is the same power sign alone, in the theme's text colour and as high as the speaker beside it.
+//!
+//! The apple item in a picture of the collection is the same thing, a button with a picture at rest and one under the pointer
+//! ([`PowerItem::worn`]); the drawn apple is `items::apple`.
 
 use tiny_skia::Pixmap;
 
@@ -31,6 +34,7 @@ pub(crate) fn sign(ink: &str) -> String {
 }
 
 pub struct PowerItem {
+    kind: &'static str,
     rest: GlyphPicture,
     /// under the pointer: the disc, or the picture of the collection with all its frames
     over: Vec<GlyphPicture>,
@@ -44,7 +48,13 @@ impl PowerItem {
     /// under the pointer too); `ink`: the theme's text colour.
     pub fn new(placed: impl Into<Placed>, dpr: f64, svg: Option<&str>, ink: &str) -> PowerItem {
         let (placed, sign) = (placed.into(), sign(ink));
-        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], moves: None, motion: Motion::default(), hover: false }
+        PowerItem { kind: "power", rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], moves: None, motion: Motion::default(), hover: false }
+    }
+
+    /// The button of the item `kind` in a picture of the collection, in the device rectangle `room`.
+    pub fn worn(kind: &'static str, room: IRect, art: &ButtonArt) -> PowerItem {
+        let empty = PowerItem { kind, rest: GlyphPicture::from_pixmap(room, None), over: Vec::new(), moves: None, motion: Motion::default(), hover: false };
+        empty.with_art(Some(art))
     }
 
     /// Pictures of the collection in the place of the sign and the disc (`None`: the sign and the disc).
@@ -80,7 +90,7 @@ impl PowerItem {
 
 impl Item for PowerItem {
     fn kind(&self) -> &str {
-        "power"
+        self.kind
     }
 
     fn bounds(&self) -> IRect {
@@ -88,7 +98,7 @@ impl Item for PowerItem {
     }
 
     fn rects(&self) -> Vec<(&'static str, IRect)> {
-        vec![("power", self.rest.bounds())]
+        vec![(self.kind, self.rest.bounds())]
     }
 
     fn set_lit(&mut self, lit: bool) -> Option<IRect> {
@@ -193,6 +203,19 @@ mod tests {
             power.paint_dynamic(&mut canvas, whole);
         }
         gallery::save(Some(canvas), "bar", "power-rest-open-hover");
+    }
+
+    #[test]
+    fn the_apple_in_a_picture_of_the_collection_fills_its_room() {
+        let mut skull = Pixmap::new(20, 20).expect("pixmap");
+        skull.data_mut().as_chunks_mut::<4>().0.fill([200, 0, 0, 255]);
+        let art = ButtonArt { rest: skull.clone(), lit: Reel::plain(vec![skull], TURN_MS) };
+        let room = IRect::new(3, 2, 43, 42);
+        let mut apple = PowerItem::worn("apple", room, &art);
+        assert_eq!((apple.kind(), apple.bounds(), apple.rects()), ("apple", room, vec![("apple", room)]));
+        assert_eq!(apple.drawn().map(|p| p.pixels().iter().filter(|p| p.alpha() == 255).count()), Some(1600));
+        apple.set_hover(true);
+        assert!(apple.drawn().is_some() && apple.tick_period_ms().is_none(), "one picture stands still under the pointer");
     }
 
     #[test]
