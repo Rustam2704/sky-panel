@@ -107,6 +107,7 @@ pub fn argb_to_pixmap(a: &Argb) -> Option<Pixmap> {
 }
 
 /// The icon at `px` x `px` device pixels: the resolved file, else the pixmap nearest above `px` (else the biggest), else `None`.
+/// A pixmap is scaled with the filter of the PNG files (`foreign::draw`), so a program's own picture is as sharp as its theme icon.
 pub fn render(set: &IconSet, px: u32) -> Option<Pixmap> {
     if px == 0 {
         return None;
@@ -128,14 +129,18 @@ pub fn render(set: &IconSet, px: u32) -> Option<Pixmap> {
     let (w, h) = (src.width() as f32 * scale, src.height() as f32 * scale);
     let mut out = Pixmap::new(px, px)?;
     let t = Transform::from_row(scale, 0.0, 0.0, scale, (px as f32 - w) / 2.0, (px as f32 - h) / 2.0);
-    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
     out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
     Some(out)
 }
 
 /// The icon at `px` x `px` device pixels with the overlay drawn over it.
 pub fn render_with_overlay(set: &IconSet, overlay: &IconSet, px: u32, dpr: f64) -> Option<Pixmap> {
-    let mut base = render(set, px)?;
+    Some(with_overlay(render(set, px)?, overlay, px, dpr))
+}
+
+/// `base`, an icon of `px` x `px` device pixels, with the overlay drawn over it.
+pub fn with_overlay(mut base: Pixmap, overlay: &IconSet, px: u32, dpr: f64) -> Pixmap {
     if !overlay.is_empty() {
         let (overlay_size, margin) = if overlay.file.is_some() {
             let s = if px < 32 {
@@ -159,7 +164,7 @@ pub fn render_with_overlay(set: &IconSet, overlay: &IconSet, px: u32, dpr: f64) 
             base.draw_pixmap(x, y, src.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
-    Some(base)
+    base
 }
 
 #[cfg(test)]

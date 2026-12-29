@@ -12,7 +12,7 @@ use tiny_skia::{Color, Paint, Pixmap, Transform};
 use super::clock::{ClockItem, Placed};
 use crate::render::vector::gpu::View;
 use super::strip::{StripItem, StripModel};
-use super::tray::{chosen_item, InlineSni, TrayButton, TrayChange, TrayEvent};
+use super::tray::{chosen_item, InlineSni, ThemeArt, TrayButton, TrayChange, TrayEvent};
 use crate::tray::ItemData;
 use super::live::{Dynamic, Feed, Live};
 use super::{Item, Placeholder, StaticCx};
@@ -239,10 +239,11 @@ impl Scene {
                 }
                 ("sni", Some(picture), _) => {
                     let entry = inputs.items.iter().find(|i| i.key == slot.key);
-                    let off = entry.and_then(|i| i.icon.as_deref().or(i.app.as_deref()))
-                        .and_then(|name| inputs.live.application_icon(name, (picture.h * dpr).round() as u32))
-                        .map(|icon| crate::render::vector::fade(&icon, 0.50));
-                    let view = Rc::new(RefCell::new(InlineSni::new(selected.unwrap_or_default().to_string(), picture, dpr, selected_data, off)));
+                    // drawn at the very size of its place: painting does not scale it
+                    let side = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr).height().max(0) as u32;
+                    let art = entry.and_then(|i| i.icon.as_deref().or(i.app.as_deref()))
+                        .and_then(|name| Some(ThemeArt { name: name.to_string(), picture: inputs.live.application_icon(name, side)? }));
+                    let view = Rc::new(RefCell::new(InlineSni::new(selected.unwrap_or_default().to_string(), picture, dpr, selected_data, art)));
                     sni = Some(Rc::clone(&view));
                     Box::new(SniItem(view))
                 }

@@ -371,20 +371,30 @@ impl Item for TrayButton {
 }
 
 /// One inline view of a record owned by the tray host. It never opens a bus connection.
+/// The theme icon of the indicator's application, drawn at the indicator's own device size.
+pub struct ThemeArt {
+    pub name: String,
+    pub picture: Pixmap,
+}
+
 pub struct InlineSni {
     id: String,
     bounds: IRect,
     dpr: f64,
     data: Option<ItemData>,
     image: Option<Pixmap>,
+    /// the application's theme icon: what its record shows when it names that icon
+    art: Option<ThemeArt>,
+    /// the same icon faded: the application does not run
     off: Option<Pixmap>,
     lit: bool,
 }
 
 impl InlineSni {
-    pub fn new(id: String, picture: Rect, dpr: f64, data: Option<&ItemData>, off: Option<Pixmap>) -> Self {
+    pub fn new(id: String, picture: Rect, dpr: f64, data: Option<&ItemData>, art: Option<ThemeArt>) -> Self {
         let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
-        let mut item = Self { id, bounds, dpr, data: None, image: None, off, lit: false };
+        let off = art.as_ref().map(|art| crate::render::vector::fade(&art.picture, 0.50));
+        let mut item = Self { id, bounds, dpr, data: None, image: None, art, off, lit: false };
         item.update(data);
         item
     }
@@ -394,7 +404,15 @@ impl InlineSni {
         let changed = self.data.as_ref().map(|d| (d.shown_icon(), &d.overlay)) != data.map(|d| (d.shown_icon(), &d.overlay));
         if changed {
             let px = self.bounds.height().max(0) as u32;
-            self.image = data.and_then(|d| icon::render_with_overlay(d.shown_icon(), &d.overlay, px, self.dpr));
+            self.image = data.and_then(|d| {
+                let set = d.shown_icon();
+                // the file the tray's worker found is for the popup's size, smaller than this place: the theme icon of the
+                // application itself is the picture already made for it
+                match self.art.as_ref().filter(|art| art.name == set.name && d.theme_path.is_empty()) {
+                    Some(art) => Some(icon::with_overlay(art.picture.clone(), &d.overlay, px, self.dpr)),
+                    None => icon::render_with_overlay(set, &d.overlay, px, self.dpr),
+                }
+            });
         }
         self.data = data.cloned();
         changed.then_some(self.bounds)
@@ -605,7 +623,8 @@ mod tests {
         let mut theme = Pixmap::new(37, 37).expect("theme icon");
         theme.fill(Color::from_rgba8(20, 100, 220, 255));
         let off = crate::render::vector::fade(&theme, 0.50);
-        let mut view = InlineSni::new("example.pin".into(), picture, 1.0, None, Some(off.clone()));
+        let art = ThemeArt { name: "example".into(), picture: theme.clone() };
+        let mut view = InlineSni::new("example.pin".into(), picture, 1.0, None, Some(art));
         assert!(!view.running());
         assert_eq!(view.bounds.height(), 37);
         assert_eq!(view.off.as_ref().expect("off art").data(), off.data());
@@ -617,6 +636,14 @@ mod tests {
         assert_eq!(view.update(Some(&live)), Some(view.bounds()));
         assert!(view.running());
         assert!(view.image.is_some());
+        // running and naming its theme icon: the very picture of the application that does not run, not faded
+        let named = ItemData { icon: IconSet { name: "example".into(), ..IconSet::default() }, ..live.clone() };
+        view.update(Some(&named));
+        assert_eq!(view.image.as_ref().expect("theme art").data(), theme.data());
+        // an icon of that name in the item's own folder is another picture
+        view.update(Some(&live));
+        view.update(Some(&ItemData { theme_path: "/nonexistent".into(), ..named }));
+        assert!(view.image.is_none());
         assert_eq!(view.update(None), Some(view.bounds()));
         assert!(!view.running());
     }
