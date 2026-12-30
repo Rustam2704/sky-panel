@@ -19,8 +19,9 @@ const SKY_PANEL: Product<'static> = Product {
     desktop: false,
     icon_sizes: &[],
     files: &[("sky-panel.service", "share/systemd/user/sky-panel.service")],
-    // what the program is compiled from: its code, the Wayland protocols and the files of setup it embeds
-    sources: &["src", "protocols", "vendor", "xtask", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
+    // what the program is compiled from: its code, the build script, the Wayland protocols, the pictures it embeds (`art`) and the
+    // files of setup it embeds
+    sources: &["src", "build.rs", "protocols", "art", "vendor", "xtask", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
     keys_file: "src/update-keys.txt",
     addresses: Addresses::Download,
 };
