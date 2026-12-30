@@ -84,6 +84,12 @@ impl Published {
             published.more.notify_all();
         }
     }
+    /// Wait until the model has woken its owner `n` times; the bound only turns a wake that never comes into a failure.
+    fn wait_woken(&self, n: usize) {
+        let (count, waited) = self.more.wait_timeout_while(self.count.lock().unwrap(), Duration::from_secs(10), |count| *count < n).unwrap();
+        drop(count);
+        assert!(!waited.timed_out(), "the model did not wake its owner");
+    }
     /// Wait for a snapshot the predicate takes; the bound only turns one that never comes into a failure.
     fn wait_for(&self, handle: &WifiHandle, predicate: impl Fn(&WifiSnapshot) -> bool) -> WifiSnapshot {
         let limit = std::time::Instant::now() + Duration::from_secs(10);
@@ -1702,16 +1708,14 @@ fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
 /// A connection that fails is "NetworkManager unavailable" with the reason, announced by the wake, and the handle says it is gone.
 #[test]
 fn a_failed_connection_is_published_as_network_manager_unavailable() {
-    let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let wake = Arc::clone(&woke);
-    let handle = WifiHandle::connecting(|| Err("no system bus".to_string()), Box::new(move || wake.store(true, std::sync::atomic::Ordering::SeqCst)), Duration::from_secs(15));
-    let s = wait_for(&handle, |s| s.nm_down);
+    let published = Arc::new(Published::default());
+    let handle = WifiHandle::connecting(|| Err("no system bus".to_string()), Box::new(published.wake()), Duration::from_secs(15));
+    // the snapshot and "gone" are stored before the wake: at the first wake both are there to be read
+    published.wait_woken(1);
+    assert!(handle.is_gone(), "the wake came before the handle says it is gone");
+    let s = handle.snapshot();
+    assert!(s.nm_down);
     assert_eq!(s.error.as_deref(), Some("no system bus"));
-    for _ in 0..100 {
-        if handle.is_gone() && woke.load(std::sync::atomic::Ordering::SeqCst) { return; }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("the handle did not report that it is gone and wake its owner");
 }
 
 /// The fixture while NetworkManager itself retries the saved profile "/C/1" (active "/A/retry", not the attempt's).
