@@ -172,7 +172,7 @@ fn bluetooth_power_wish_ends_after_result_and_following_read() {
     *fake.hold_power.lock().unwrap() = Some(gate);
     handle.command(BtCommand::SetPower(true));
     wait_actions(&fake, 2);
-    assert_eq!(handle.snapshot().pending_power, Some(true));
+    wait_for(&handle, |snapshot| snapshot.pending_power == Some(true));
     release.send(()).unwrap();
     let settled = wait_for(&handle, |snapshot| snapshot.pending_power.is_none());
     assert!(!settled.powered, "the read still says the adapter is off");
