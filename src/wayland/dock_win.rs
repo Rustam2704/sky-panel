@@ -419,8 +419,9 @@ fn elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
 
 // ----------------------------------------------------------------------------------------------- the menus (QMenu, Breeze rules)
 
-// The numbers are the ones `popup.rs` documents for the panel's own right-click menu (Breeze `QMenu`, oracle 192 x 37 for one entry); copied here
-// so the dock's menu does not depend on that file's constants.
+// The sizes are the constants of `items::dock_list` (`PAD`, `ROW_H`, `bar_width`), so the menu of a slot and the same cells below a held list
+// are one size; `wayland::kit` lights those cells. `HOVER`, how strongly the list of windows lights the row under the pointer, is the tray
+// menu's own constant: the two lists are lit alike.
 use crate::tray::menu::HOVER;
 
 /// The menu's shadow offsets (left, top, right, bottom) of the original's `org_kde_kwin_shadow` (probe 0.9 (e)).
