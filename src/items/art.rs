@@ -241,6 +241,11 @@ fn quarters(level: f64) -> f64 {
     if level <= 0.0 { 0.0 } else { (level.min(1.0) * 4.0).ceil() / 4.0 }
 }
 
+/// Which of `n` pictures stands for a level, counted from 1. (What `LevelArt::seen` made of a level, `k / n`, is `k` again.)
+fn picture_of(level: f64, n: usize) -> usize {
+    ((level * n as f64 - 1e-9).ceil() as usize).clamp(1, n)
+}
+
 impl LevelArt {
     fn load(folder: &Folder, spec: &Spec) -> Result<LevelArt, String> {
         let maybe = |name: &str| folder.has(name).then(|| folder.picture(name)).transpose();
@@ -374,8 +379,11 @@ impl LevelArt {
 
     /// The level as this picture tells it: two levels of one value look the same.
     pub fn seen(&self, show: Show) -> Show {
-        let fine = matches!(self.how, How::Fill | How::Tiers);
-        let step = |v: f64| if fine { (v.clamp(0.0, 1.0) * 100.0).round() / 100.0 } else { quarters(v) };
+        let step = |v: f64| match self.how {
+            How::Fill | How::Tiers => (v.clamp(0.0, 1.0) * 100.0).round() / 100.0,
+            How::Steps => picture_of(v, self.pictures.len()) as f64 / self.pictures.len() as f64,
+            _ => quarters(v),
+        };
         match show {
             Show::Level(v) => Show::Level(step(v)),
             Show::Halves(a, b) => Show::Halves(step(a), step(b)),
@@ -439,7 +447,7 @@ impl LevelArt {
         match self.how {
             How::Steps => {
                 let n = self.pictures.len();
-                sized(&self.pictures[((level * n as f64).ceil() as usize).clamp(1, n) - 1], w, h)
+                sized(&self.pictures[picture_of(level, n) - 1], w, h)
             }
             How::Fill => {
                 let of = |all: &[Pixmap]| sized(&all[frame % all.len()], w, h);
@@ -450,7 +458,7 @@ impl LevelArt {
             }
             How::Tiers => {
                 let n = self.pictures.len();
-                let full = sized(&self.pictures[((level * n as f64).ceil() as usize).clamp(1, n) - 1], w, h)?;
+                let full = sized(&self.pictures[picture_of(level, n) - 1], w, h)?;
                 // (the part that waits is the same whichever colour the level has)
                 let mut out = unlit_deep(&sized(&self.pictures[0], w, h)?);
                 let from = if level >= 1.0 { 0 } else { row_of(level) * w as usize * 4 };
@@ -718,6 +726,24 @@ mod tests {
         let px = |x: usize| p.pixels()[x];
         assert_eq!((px(5).red(), px(25).alpha()), (200, 0));
         assert!(px(45).red() < 40);
+    }
+
+    #[test]
+    fn every_picture_of_the_steps_has_its_own_part_of_the_level() {
+        for n in 2..=16u8 {
+            let shelf = Shelf::new();
+            let names: Vec<_> = (1..=n).map(|k| format!("{k}.png")).collect();
+            let pictures: Vec<_> = names.iter().zip(1..).map(|(name, k)| (name.as_str(), plain(8, 8, [k * 10, 0, 0, 255]))).collect();
+            shelf.put("gpu", "portals", r#"{"how":"steps"}"#, &pictures);
+            let art = shelf.level("gpu", "portals");
+            let left = |show| row(&art.drawn(show, 0, &COLOURS, 8, 8).expect("p"), 4)[0] / 10;
+            for k in 1..=n {
+                let middle = (f64::from(k) - 0.5) / f64::from(n);
+                assert_eq!((left(Show::Level(middle)), left(Show::Halves(middle, 1.0))), (k, k), "picture {k} of {n}");
+                assert_eq!(left(Show::Level(f64::from(k) / f64::from(n))), k, "the end of part {k} of {n}");
+            }
+            assert_eq!(left(Show::Level(0.0)), 1);
+        }
     }
 
     #[test]
