@@ -94,6 +94,20 @@ impl Held {
     }
 }
 
+/// The part of a wheel notch not yet sent to the icon under the pointer, per axis.
+#[derive(Default)]
+struct Wheel {
+    v: f64,
+    h: f64,
+}
+
+impl Wheel {
+    fn reset(&mut self) {
+        self.v = 0.0;
+        self.h = 0.0;
+    }
+}
+
 /// Changes the open menu list; a held button is let go when the rows are others afterwards: its release is not a click on what stands
 /// there now.
 fn change_rows<T>(view: &mut MenuView, held: &mut Held, change: impl FnOnce(&mut MenuView) -> T) -> T {
@@ -106,14 +120,19 @@ fn change_rows<T>(view: &mut MenuView, held: &mut Held, change: impl FnOnce(&mut
 }
 
 /// The same for the open grid (`Grid::sync`): a held button is let go when its cell holds another icon afterwards, or none. Its release
-/// is not a click on the program that took the cell.
-fn change_cells(grid: &mut Grid, held: &mut Held, keys: &[String]) -> (bool, Shape) {
+/// is not a click on the program that took the cell. The part of a wheel notch made over an icon is dropped the same way: it is not
+/// sent to the one that took the hovered cell.
+fn change_cells(grid: &mut Grid, held: &mut Held, wheel: &mut Wheel, keys: &[String]) -> (bool, Shape) {
     let pressed = held.button.map(|(_, cell)| cell);
     let key = |grid: &Grid| pressed.and_then(|cell| grid.key_at(cell)).map(str::to_string);
     let before = key(grid);
+    let hovered = grid.hover().and_then(|cell| grid.key_at(cell).map(|key| (cell, key.to_string())));
     let out = grid.sync(keys);
     if key(grid) != before {
         held.cancel();
+    }
+    if hovered.is_some_and(|(cell, key)| grid.key_at(cell) != Some(key.as_str())) {
+        wheel.reset();
     }
     out
 }
@@ -128,8 +147,7 @@ struct GridPopup {
     reposition: u32,
     /// where the compositor put the popup (`xdg_popup.configure`), in the panel window's logical px: the tooltip anchors need it
     placed: Option<(i32, i32, i32, i32)>,
-    scroll_acc_v: f64,
-    scroll_acc_h: f64,
+    wheel: Wheel,
 }
 
 struct MenuPopup {
@@ -533,7 +551,7 @@ impl TrayCtl {
         let grab = env.seat.as_ref().map(|s| (s, self.serial));
         let surface = PopupSurface::create(&globals, env.qh, id, Parent::Layer(layer), size, &place, scale120, grab);
         log::info("tray-popup", &[("state", "open"), ("panel", &panel.to_string()), ("cells", &keys.len().to_string()), ("size", &format!("{}x{}", size.0, size.1)), ("at", &format!("{},{}", place.anchor_rect.0, geometry::HEIGHT))]);
-        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, scroll_acc_v: 0.0, scroll_acc_h: 0.0 });
+        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, wheel: Wheel::default() });
         true
     }
 
@@ -708,7 +726,7 @@ impl TrayCtl {
         let mut tips = Vec::new();
         if let Some(g) = self.grid.as_mut() {
             let hovered = g.grid.hover().and_then(|cell| Some((cell, g.grid.key_at(cell)?.to_string())));
-            let (c, shape) = change_cells(&mut g.grid, &mut g.held, &keys);
+            let (c, shape) = change_cells(&mut g.grid, &mut g.held, &mut g.wheel, &keys);
             changed |= c;
             grew = shape == Shape::Grown;
             // the item under a still pointer went away: its tooltip goes with it, and one that took its cell shows its own
@@ -759,8 +777,7 @@ impl TrayCtl {
                 let before = g.grid.hover();
                 if g.grid.set_hover(c) {
                     if before != c {
-                        g.scroll_acc_v = 0.0;
-                        g.scroll_acc_h = 0.0;
+                        g.wheel.reset();
                     }
                     let tips = self.tip_changes(before, c);
                     self.draw_grid(env);
@@ -771,8 +788,7 @@ impl TrayCtl {
                 let before = g.grid.hover();
                 let pressed_changed = g.grid.set_pressed(None);
                 if g.grid.set_hover(None) {
-                    g.scroll_acc_v = 0.0;
-                    g.scroll_acc_h = 0.0;
+                    g.wheel.reset();
                     let tips = self.tip_changes(before, None);
                     self.draw_grid(env);
                     return Outcome { closed_panel: None, tips };
@@ -782,8 +798,7 @@ impl TrayCtl {
             Ev::Cancel => {
                 g.held.cancel();
                 let pressed_changed = g.grid.set_pressed(None);
-                g.scroll_acc_v = 0.0;
-                g.scroll_acc_h = 0.0;
+                g.wheel.reset();
                 if pressed_changed { self.draw_grid(env); }
             }
             // `StatusNotifierItem.qml:77-85`: both axes, each only when its `angleDelta` is not 0
@@ -1160,7 +1175,7 @@ fn scroll_delta(acc: &mut f64, steps: f64) -> Option<i32> {
 }
 
 fn scroll_cell(g: &mut GridPopup, host: Option<&Host>, pos: (f64, f64), steps: f64, orientation: &str) {
-    let acc = if orientation == "horizontal" { &mut g.scroll_acc_h } else { &mut g.scroll_acc_v };
+    let acc = if orientation == "horizontal" { &mut g.wheel.h } else { &mut g.wheel.v };
     let (Some(delta), Some(host)) = (scroll_delta(acc, steps), host) else { return };
     if let Some(c) = g.grid.cell_at(pos.0, pos.1)
         && let Some(key) = g.grid.key_at(c)
@@ -1518,20 +1533,52 @@ mod tests {
             (Grid::open(&keys(names)), held)
         };
         let (mut grid, mut held) = press(&["a"]);
-        assert_eq!(change_cells(&mut grid, &mut held, &keys(&["b"])), (true, Shape::Same));
+        assert_eq!(change_cells(&mut grid, &mut held, &mut Wheel::default(), &keys(&["b"])), (true, Shape::Same));
         assert_eq!(grid.key_at(0), Some("b"));
         assert_eq!(held.release(Button::Left, Some(0)), None, "b was not pressed");
 
         let (mut grid, mut held) = press(&["a"]);
-        change_cells(&mut grid, &mut held, &[]);
-        change_cells(&mut grid, &mut held, &keys(&["b"]));
+        change_cells(&mut grid, &mut held, &mut Wheel::default(), &[]);
+        change_cells(&mut grid, &mut held, &mut Wheel::default(), &keys(&["b"]));
         assert_eq!(grid.key_at(0), Some("b"));
         assert_eq!(held.release(Button::Left, Some(0)), None, "b came later into the cell a had left");
 
         // the other cells change, the pressed icon stays: its release is a click
         let (mut grid, mut held) = press(&["a", "b"]);
-        assert_eq!(change_cells(&mut grid, &mut held, &keys(&["c", "a"])), (true, Shape::Same));
+        assert_eq!(change_cells(&mut grid, &mut held, &mut Wheel::default(), &keys(&["c", "a"])), (true, Shape::Same));
         assert_eq!(held.release(Button::Left, Some(0)), Some(0));
+    }
+
+    #[test]
+    fn half_a_notch_over_an_icon_is_not_given_to_the_one_that_took_its_cell() {
+        let keys = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let half = |names: &[&str]| {
+            let mut grid = Grid::open(&keys(names));
+            grid.set_hover(Some(0));
+            let mut wheel = Wheel::default();
+            assert_eq!(scroll_delta(&mut wheel.v, 0.5), None);
+            assert_eq!(scroll_delta(&mut wheel.h, 0.5), None);
+            (grid, wheel)
+        };
+        let (mut grid, mut wheel) = half(&["a"]);
+        change_cells(&mut grid, &mut Held::default(), &mut wheel, &keys(&["b"]));
+        assert_eq!(grid.key_at(0), Some("b"));
+        assert_eq!(scroll_delta(&mut wheel.v, 0.5), None, "b got only its own half");
+        assert_eq!(scroll_delta(&mut wheel.h, 0.5), None, "the same across");
+
+        let (mut grid, mut wheel) = half(&["a"]);
+        change_cells(&mut grid, &mut Held::default(), &mut wheel, &[]);
+        change_cells(&mut grid, &mut Held::default(), &mut wheel, &keys(&["b"]));
+        assert_eq!(grid.key_at(0), Some("b"));
+        assert_eq!(scroll_delta(&mut wheel.v, 0.5), None, "b came later into the cell a had left");
+        assert_eq!(scroll_delta(&mut wheel.h, 0.5), None, "the same across");
+
+        // the other cell changes, the hovered icon stays: its remainder stays with it
+        let (mut grid, mut wheel) = half(&["a", "b"]);
+        change_cells(&mut grid, &mut Held::default(), &mut wheel, &keys(&["a", "c"]));
+        assert_eq!(grid.key_at(0), Some("a"));
+        assert_eq!(scroll_delta(&mut wheel.v, 0.5), Some(120));
+        assert_eq!(scroll_delta(&mut wheel.h, 0.5), Some(120));
     }
 
     fn data(id: &str, key: &str) -> Box<ItemData> {
