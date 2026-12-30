@@ -10,6 +10,7 @@
 //!
 //! The file that takes a target's place has the target's mode ([`Mode::OfReplaced`]): settings their owner closed to everybody else
 //! (0600, in a folder of dotfiles or not) stay closed after the panel wrote them. Its group is the writer's, as of any new file.
+//! A file that is to be closed to others also when this writer is the one that makes it is written by [`replace_or_make`].
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -22,6 +23,12 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// `Path.write_text` into the writer's own temporary file, `os.replace` over `target`; the temporary file removed on failure.
 pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
     write(target, bytes, Mode::OfReplaced, false)
+}
+
+/// Replace a file that is closed to others when this writer is the one that makes it: the file that takes the target's place
+/// has the target's mode, and where there was none it has `fresh` from creation.
+pub fn replace_or_make(target: &Path, bytes: &[u8], fresh: u32) -> io::Result<()> {
+    write(target, bytes, Mode::OfReplacedOr(fresh), false)
 }
 
 /// Durably replace a private file. The temporary inode has its final mode before any bytes are written.
@@ -53,6 +60,8 @@ enum Mode {
     Fresh,
     /// this one, from creation
     Given(u32),
+    /// that of the file it replaces; where there is none, this one, from creation
+    OfReplacedOr(u32),
 }
 
 /// The file that opening `path` comes to: `path` itself, or behind a symbolic link its target, there or not.
@@ -102,11 +111,11 @@ fn put(target: &Path, bytes: &[u8], mode: Mode, sync: bool) -> io::Result<()> {
     const BITS: u32 = 0o7777;
     let tmp = beside(target);
     let result = (|| {
-        let made = if let Mode::Given(mode) = mode { mode } else { 0o666 };
+        let made = if let Mode::Given(mode) | Mode::OfReplacedOr(mode) = mode { mode } else { 0o666 };
         let mut file = OpenOptions::new().write(true).create_new(true).mode(made).open(&tmp)?;
         // before any byte is in the file: one closed to others is never readable by them, not for the length of a write. Asked only
         // where the modes differ; a write that cannot keep a file closed fails and leaves the file as it was
-        if matches!(mode, Mode::OfReplaced)
+        if matches!(mode, Mode::OfReplaced | Mode::OfReplacedOr(_))
             && let Ok(replaced) = fs::metadata(target)
             && replaced.is_file()
         {
@@ -246,6 +255,20 @@ mod tests {
         std::os::unix::fs::symlink("panel.json", &link).expect("link");
         assert!(replace(&link, b"{}").is_err());
         assert_eq!(names(&dir), ["panel.json"]);
+    }
+
+    #[test]
+    fn a_file_made_has_the_given_mode_and_one_replaced_keeps_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("or-make");
+        let target = dir.join("state");
+        let mode = || fs::metadata(&target).expect("the file").permissions().mode() & 0o7777;
+        replace_or_make(&target, b"a", 0o600).expect("made");
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).expect("chmod");
+        replace_or_make(&target, b"b", 0o600).expect("replaced");
+        assert_eq!((mode(), fs::read_to_string(&target).expect("text")), (0o640, "b".to_owned()));
+        assert_eq!(names(&dir), ["state"]);
     }
 
     #[test]

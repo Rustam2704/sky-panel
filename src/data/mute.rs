@@ -201,16 +201,10 @@ pub fn delete_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<(), S
         _ => Ok(()),
     }
 }
+/// The crate's writer of "replace a file" (a link stays a link), plus the parent folder; a file it makes is closed to others.
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-    let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
-    let temp = path.with_file_name(format!(".mute-{}", std::process::id()));
-    let result = std::fs::write(&temp, content)
-        .and_then(|()| std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)))
-        .and_then(|()| std::fs::rename(&temp, path));
-    if result.is_err() { let _ = std::fs::remove_file(&temp); }
-    result.map_err(|e| e.to_string())
+    crate::atomic::replace_or_make(path, content, 0o600).map_err(|e| e.to_string())
 }
 pub fn save(machine: &Machine, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
     let path = state_path(env).ok_or("HOME and XDG_STATE_HOME are unset")?;
@@ -408,6 +402,28 @@ mod tests {
         assert_eq!(adopted.microphone, saved.microphone);
         assert!(!adopted.output.on);
         assert_eq!(std::fs::read_to_string(config).unwrap(), plasma);
+    }
+    #[test]
+    fn the_writer_keeps_a_link_a_link_and_a_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::scratch::ScratchDir::new("mute-writer");
+        let (config, dotfiles) = (scratch.path().join("config"), scratch.path().join("dotfiles"));
+        std::fs::create_dir(&config).unwrap();
+        std::fs::create_dir(&dotfiles).unwrap();
+        let file = dotfiles.join("plasmaparc");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = config.join("plasmaparc");
+        std::os::unix::fs::symlink("../dotfiles/plasmaparc", &link).unwrap();
+        atomic_write(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "the link became a file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777, 0o640);
+        assert_eq!(std::fs::read_dir(&config).unwrap().count(), 1);
+        let state = scratch.path().join("state/mute");
+        atomic_write(&state, b"state").unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "state");
+        assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o600);
     }
     #[test]
     fn a_damaged_state_file_is_set_aside_and_not_an_end_of_the_mute_mode() {
