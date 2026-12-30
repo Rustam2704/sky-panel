@@ -289,7 +289,8 @@ enum Msg {
     /// a device's info; the last field is [`Conn::sets`] when its query was sent
     MuteDevice(u64, Kind, u32, Dev, u64),
     MuteCommand(Kind, Option<bool>, Option<Sender<Option<Pressed>>>),
-    /// the default device's name; the second number is the question's ([`Conn::asked`])
+    /// the default device's name, `None` when there is none or the server failed to say; the second number is the question's
+    /// ([`Conn::asked`])
     MuteDefault(u64, u64, Kind, Option<bool>, Option<String>),
     Stop,
 }
@@ -489,14 +490,26 @@ impl Conn {
             }
         });
     }
+    /// Which device is the server's default now, whatever device the bar's picture is told to show ([`Config::sink`]): the first half
+    /// of a pressed mute. It is asked as a device by the server's alias and not as the server's info: a failed or unanswered question
+    /// ends this list with an error, which is the answer «no device», while the binding asserts that a server's info is there and
+    /// the assertion ends the panel.
     fn mute_default(&mut self, kind: Kind, on: Option<bool>, reply: Option<Sender<Option<Pressed>>>) {
         self.questions += 1;
         let (id, number, tx) = (self.id, self.questions, self.tx.clone());
         let asked = self.ready(|ctx| {
-            let _ = ctx.introspect().get_server_info(move |info| {
-                let name = match kind { Kind::Output => info.default_sink_name.as_ref(), Kind::Microphone => info.default_source_name.as_ref() }.map(|s| s.to_string());
-                let _ = tx.send(Msg::MuteDefault(id, number, kind, on, name));
-            });
+            let intro = ctx.introspect();
+            let mut name = None;
+            match kind {
+                Kind::Output => { let _ = intro.get_sink_info_by_name(DEFAULT_SINK, move |r| match r {
+                    ListResult::Item(i) => name = i.name.as_ref().map(|s| s.to_string()),
+                    ListResult::End | ListResult::Error => { let _ = tx.send(Msg::MuteDefault(id, number, kind, on, name.take())); }
+                }); }
+                Kind::Microphone => { let _ = intro.get_source_info_by_name(DEFAULT_SOURCE, move |r| match r {
+                    ListResult::Item(i) => name = i.name.as_ref().map(|s| s.to_string()),
+                    ListResult::End | ListResult::Error => { let _ = tx.send(Msg::MuteDefault(id, number, kind, on, name.take())); }
+                }); }
+            }
         });
         if asked && let Some(reply) = reply { self.asked.insert(number, reply); }
     }
