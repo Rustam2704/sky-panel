@@ -130,7 +130,7 @@ pub trait WindowsHost:
     fn windows(&mut self) -> Option<&mut WindowsClient>;
     /// The outputs with their logical geometry (for the `ScreenGeometry` of a window).
     fn screens(&self) -> Vec<Screen>;
-    /// Called after every batch of changes, before the observers; the host reschedules timers (`Model::next_startup_deadline`)
+    /// Called after every batch of changes, after the observers; the host reschedules timers (`Model::next_startup_deadline`)
     /// or repaints here.
     fn windows_changed(&mut self, _changes: &[Change]) {}
     /// Request coalescing flush at the end of the current event loop turn.
