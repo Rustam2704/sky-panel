@@ -1131,6 +1131,17 @@ mod tests {
         assert_eq!(bounded_title("Документ".into()), "Документ");
         let long = bounded_title("ж".repeat(5000));
         assert_eq!((long.chars().count(), long.ends_with('…')), (TITLE_MAX + 1, true));
+        let mut m = Model::new();
+        m.set_startup_timeout_ms(12_000);
+        let row = |m: &mut Model, seq: u32| {
+            at(m, Event::Startup(StartupEvent::New { seq }));
+            at(m, Event::Startup(StartupEvent::AppId { seq, app_id: "foot".into() }));
+        };
+        row(&mut m, 1);
+        assert_eq!(at(&mut m, Event::Reset), vec![Change::Reset]);
+        assert!(m.startups().is_empty(), "the rows of the connection that went away are dropped");
+        row(&mut m, 2);
+        assert_eq!(m.next_startup_deadline(), Some(13_000), "now_ms 1000 + the timeout set before the reset, not the 5 s default");
     }
 
     #[test]
