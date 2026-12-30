@@ -63,7 +63,7 @@ pub enum Request {
     ForceClose { uuids: Vec<String> },
     /// `tasks.requestNewInstance(idx)`: run the application of the row (`runApp(appData)`, `tasktools.cpp:553-577`).
     NewInstance { url: String },
-    /// `startWithoutWindow()` (`:136`): the Telegram indicator runs `sky-telegram-toggle`.
+    /// `startWithoutWindow()` (`:136`): the Telegram indicator shows or hides Telegram's main window (`dbus::telegram_toggle`).
     StartWithoutWindow,
     /// `tasks.requestAddLauncher(url)` (`:327-329`).
     Pin { url: String },
@@ -113,11 +113,17 @@ pub fn tray_item_of_launcher(
     Some(Request::TrayItem { item: item.key.to_string(), from: from.clone(), slot: Some(key.clone()) })
 }
 
-/// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = the Telegram indicator without a
-/// window). `selected` is `selectedSlot`; it is set to the slot (`:140`). `start_without_window` = the instance has a `startWithoutWindow`.
+/// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = an indicator without a window).
+/// `selected` is `selectedSlot`; it is set to the slot (`:140`). `start_without_window` = the instance has a `startWithoutWindow` (the
+/// Telegram indicator). Unlike the original, such a click never goes to a row: Telegram's main window is kept out of the task list, so
+/// the rows are only its other windows (a call, the media viewer), and with a call open the click reached the call and never the chats
+/// (28.12.2026). Those windows are in the indicator's hover list.
 pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, slot: Option<&Key>, force_new: bool, start_without_window: bool) -> Option<Request> {
-    // `if (!slot) { if (startWithoutWindow) startWithoutWindow(); return }` (:135)
-    let Some(key) = slot else { return start_without_window.then_some(Request::StartWithoutWindow) };
+    if start_without_window {
+        return Some(Request::StartWithoutWindow);
+    }
+    // `if (!slot) return` (:135)
+    let key = slot?;
     let row = rows.iter().find(|r| &r.key == key)?;
     // `selectedSlot = slot` (:140); a group parent that was not selected is the callLater branch (:136-139), run at once
     *selected = Some(key.clone());
@@ -540,6 +546,12 @@ mod tests {
         assert_eq!(selected.as_deref(), Some("w:0"));
         assert_eq!(click_slot(&rows, &[], &mut selected, None, false, true), Some(Request::StartWithoutWindow));
         assert_eq!(click_slot(&rows, &[], &mut selected, None, false, false), None);
+        // a call window has a row, the main window has none: the click is still the main window's
+        for active in [false, true] {
+            let call = win(0, "org.telegram.desktop", active, false);
+            let asked = click_slot(std::slice::from_ref(&call), &[], &mut selected, Some(&call.key), false, true);
+            assert_eq!(asked, Some(Request::StartWithoutWindow), "call active: {active}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The click on the Telegram indicator when the dock lists no Telegram window: the translation of
+//! The left click on the Telegram indicator, whatever other windows Telegram has open: the translation of
 //! `desktop-hosts/spectre/bin/sky-telegram-toggle` (plan SMALL-P 4, task T-TG), now code of the panel (the dock was its only caller).
 //!
 //! A one-shot KWin script ([`super::kwin_oneshot`]) shows and focuses the Telegram window (KWin switches to its desktop), minimises it
