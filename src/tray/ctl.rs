@@ -105,6 +105,19 @@ fn change_rows<T>(view: &mut MenuView, held: &mut Held, change: impl FnOnce(&mut
     out
 }
 
+/// The same for the open grid (`Grid::sync`): a held button is let go when its cell holds another icon afterwards, or none. Its release
+/// is not a click on the program that took the cell.
+fn change_cells(grid: &mut Grid, held: &mut Held, keys: &[String]) -> (bool, Shape) {
+    let pressed = held.button.map(|(_, cell)| cell);
+    let key = |grid: &Grid| pressed.and_then(|cell| grid.key_at(cell)).map(str::to_string);
+    let before = key(grid);
+    let out = grid.sync(keys);
+    if key(grid) != before {
+        held.cancel();
+    }
+    out
+}
+
 struct GridPopup {
     panel: u32,
     surface: PopupSurface,
@@ -695,7 +708,7 @@ impl TrayCtl {
         let mut tips = Vec::new();
         if let Some(g) = self.grid.as_mut() {
             let hovered = g.grid.hover().and_then(|cell| Some((cell, g.grid.key_at(cell)?.to_string())));
-            let (c, shape) = g.grid.sync(&keys);
+            let (c, shape) = change_cells(&mut g.grid, &mut g.held, &keys);
             changed |= c;
             grew = shape == Shape::Grown;
             // the item under a still pointer went away: its tooltip goes with it, and one that took its cell shows its own
@@ -1494,6 +1507,31 @@ mod tests {
         h.press(Button::Right, Some(0));
         h.cancel();
         assert_eq!(h.release(Button::Right, Some(0)), None, "a cancelled sequence");
+    }
+
+    #[test]
+    fn a_button_held_on_an_icon_does_not_click_the_one_that_took_its_cell() {
+        let keys = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let press = |names: &[&str]| {
+            let mut held = Held::default();
+            held.press(Button::Left, Some(0));
+            (Grid::open(&keys(names)), held)
+        };
+        let (mut grid, mut held) = press(&["a"]);
+        assert_eq!(change_cells(&mut grid, &mut held, &keys(&["b"])), (true, Shape::Same));
+        assert_eq!(grid.key_at(0), Some("b"));
+        assert_eq!(held.release(Button::Left, Some(0)), None, "b was not pressed");
+
+        let (mut grid, mut held) = press(&["a"]);
+        change_cells(&mut grid, &mut held, &[]);
+        change_cells(&mut grid, &mut held, &keys(&["b"]));
+        assert_eq!(grid.key_at(0), Some("b"));
+        assert_eq!(held.release(Button::Left, Some(0)), None, "b came later into the cell a had left");
+
+        // the other cells change, the pressed icon stays: its release is a click
+        let (mut grid, mut held) = press(&["a", "b"]);
+        assert_eq!(change_cells(&mut grid, &mut held, &keys(&["c", "a"])), (true, Shape::Same));
+        assert_eq!(held.release(Button::Left, Some(0)), Some(0));
     }
 
     fn data(id: &str, key: &str) -> Box<ItemData> {

@@ -155,8 +155,9 @@ impl Grid {
     }
 
     /// Follow the model while open: vanished keys leave their cell empty, new ones take the first empty cell or open a row.
-    /// `(did anything change on screen, did the shape change)`.
+    /// `(did anything change on screen, did the shape change)`. A press is of the icon: it ends when its cell holds another one, or none.
     pub fn sync(&mut self, keys: &[String]) -> (bool, Shape) {
+        let pressed = self.pressed.and_then(|p| self.key_at(p)).map(str::to_string);
         let mut changed = false;
         for c in &mut self.cells {
             if c.as_ref().is_some_and(|k| !keys.contains(k)) {
@@ -183,7 +184,7 @@ impl Grid {
         if self.hover.is_some_and(|h| self.key_at(h).is_none()) {
             self.hover = None;
         }
-        if self.pressed.is_some_and(|p| self.key_at(p).is_none()) {
+        if self.pressed.and_then(|p| self.key_at(p)) != pressed.as_deref() {
             self.pressed = None;
         }
         (changed, shape)
@@ -395,6 +396,26 @@ mod tests {
         g.set_hover(Some(1));
         g.sync(&keys(&["a"]));
         assert_eq!(g.hover(), None, "the hovered icon left");
+    }
+
+    #[test]
+    fn a_press_is_of_the_icon_and_not_of_its_cell() {
+        let mut g = Grid::open(&keys(&["a"]));
+        g.set_pressed(Some(0));
+        g.sync(&keys(&["b"]));
+        assert_eq!((g.key_at(0), g.pressed()), (Some("b"), None), "b took the cell of a, which was pressed");
+
+        let mut g = Grid::open(&keys(&["a"]));
+        g.set_pressed(Some(0));
+        g.sync(&[]);
+        g.sync(&keys(&["b"]));
+        assert_eq!((g.key_at(0), g.pressed()), (Some("b"), None), "the same in two steps");
+
+        // the other cells change, the pressed icon stays
+        let mut g = Grid::open(&keys(&["a", "b"]));
+        g.set_pressed(Some(0));
+        assert_eq!(g.sync(&keys(&["c", "a"])), (true, Shape::Same));
+        assert_eq!((g.key_at(0), g.key_at(1), g.pressed()), (Some("a"), Some("c"), Some(0)));
     }
 
     #[test]
