@@ -159,8 +159,8 @@ struct Fake {
     rekey_error: Option<String>,
     /// what saving a trial profile is refused with
     persist_error: Option<String>,
-    /// how many times the worker asked which profile a device is activating, and the event of each question
-    activating_asked: (Mutex<usize>, Condvar),
+    /// the devices of the worker's questions "which profile is it activating", in their order, and the event of each question
+    activating_asked: (Mutex<Vec<String>>, Condvar),
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -189,7 +189,7 @@ impl Fake {
             secrets_asked: Mutex::new(Vec::new()),
             rekey_error: None,
             persist_error: None,
-            activating_asked: (Mutex::new(0), Condvar::new()),
+            activating_asked: (Mutex::new(Vec::new()), Condvar::new()),
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -240,7 +240,7 @@ impl Fake {
     fn state(&self, data: NmData, new: u32, old: u32, reason: u32) {
         *self.data.lock().unwrap() = data;
         let event = self.event();
-        let asked = *self.activating_asked.0.lock().unwrap();
+        let asked = self.activating_asked.0.lock().unwrap().len();
         event.send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
         // at prepare the worker asks which profile is activating. NetworkManager holds that answer for the whole activation; the
         // fake's lasts until the test's next step, which therefore waits for the question (a row reads "connecting" before it)
@@ -276,13 +276,28 @@ impl Fake {
     /// Block until the worker has asked `n` times which profile a device is activating (it asks when it handles a state event);
     /// the bound only turns a missing question into a failure.
     fn wait_activating_asked(&self, n: usize) {
+        self.wait_asked_of(n, |_| true);
+    }
+    /// The same for the questions about the devices `which` picks.
+    fn wait_asked_of(&self, n: usize, which: impl Fn(&str) -> bool) {
+        let count = |asked: &[String]| asked.iter().filter(|device| which(device)).count();
         let asked = self.activating_asked.0.lock().unwrap();
-        let (asked, waited) = self.activating_asked.1.wait_timeout_while(asked, Duration::from_secs(10), |asked| *asked < n).unwrap();
+        let (asked, waited) = self.activating_asked.1.wait_timeout_while(asked, Duration::from_secs(10), |asked| count(asked) < n).unwrap();
         if waited.timed_out() {
-            let count = *asked;
+            let count = count(&asked);
             drop(asked);
             panic!("the worker asked {count} times, {n} awaited");
         }
+    }
+    /// Block until the worker has handled every event sent before this call. A signal reaches the worker's queue through a
+    /// forwarding thread and a command goes there straight, so a command sent after a signal may be handled before it. The signals
+    /// keep their order among themselves: a last one, the prepare of a device that no data holds, is handled after them all and
+    /// leaves the question about that device as its trace.
+    fn wait_events_handled(&self) {
+        const NO_DEVICE: &str = "/D/none";
+        let asked = self.activating_asked.0.lock().unwrap().iter().filter(|device| *device == NO_DEVICE).count();
+        self.event().send(NmEvent::DeviceState { device: NO_DEVICE.into(), new: 40, old: 30, reason: 0 }).unwrap();
+        self.wait_asked_of(asked + 1, |device| device == NO_DEVICE);
     }
     /// Block until a `read` answered with the first device's `last_scan_ms` equal to `age`.
     fn wait_read_with_scan_age(&self, age: i64) {
@@ -364,7 +379,7 @@ impl NmBus for Fake {
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
         let answer = self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone()));
-        *self.activating_asked.0.lock().unwrap() += 1;
+        self.activating_asked.0.lock().unwrap().push(device.to_string());
         self.activating_asked.1.notify_all();
         Ok(answer)
     }
@@ -1625,6 +1640,8 @@ fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     // no activation yet: nothing to end
     fake.wpa(WpaFact::PskMismatch);
+    fake.wait_events_handled();
+    assert!(fake.actions().is_empty(), "{:?}", fake.actions());
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
     let mut going = beta_going(40);
