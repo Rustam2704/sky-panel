@@ -158,8 +158,6 @@ fn echo_loads_once_and_unloads_every_module() {
     worker.command(AudioCommand::SetEcho(true));
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "list", "short", "modules"],
-        &["pactl", "get-default-sink"],
-        &["pactl", "get-default-source"],
         &["pactl", "load-module", "module-echo-cancel", "aec_method=webrtc", "source_name=echo-cancel-source", "sink_name=echo-cancel-sink", "source_properties=device.description=Microphone-echo-cancelled", "sink_properties=device.description=Speakers-echo-cancelled"],
         &["pactl", "set-default-source", "echo-cancel-source"],
         &["pactl", "set-default-sink", "echo-cancel-sink"],
@@ -167,9 +165,9 @@ fn echo_loads_once_and_unloads_every_module() {
     bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n12\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
     // a new connection with the module already there asks and changes nothing
     worker.handle(Message::Connected);
-    assert_eq!(bus.calls()[6..], argv(&[&["pactl", "list", "short", "modules"]]));
+    assert_eq!(bus.calls()[4..], argv(&[&["pactl", "list", "short", "modules"]]));
     worker.command(AudioCommand::SetEcho(false));
-    assert_eq!(bus.calls()[7..], argv(&[
+    assert_eq!(bus.calls()[5..], argv(&[
         &["pactl", "list", "short", "modules"],
         &["pactl", "unload-module", "11"],
         &["pactl", "unload-module", "12"],
@@ -177,59 +175,23 @@ fn echo_loads_once_and_unloads_every_module() {
     assert_eq!(bus.state.lock().unwrap().writes, vec![("echo".into(), true), ("echo".into(), false)]);
 }
 
-/// A worker that switched echo cancellation on while `speakers` and `mic` were the defaults, and the server as it is after that.
-fn echo_on() -> (Arc<FakeBus>, Worker) {
-    let bus = Arc::new(FakeBus::default());
-    bus.answer(&["pactl", "get-default-sink"], "speakers\n");
-    bus.answer(&["pactl", "get-default-source"], "mic\n");
-    let mut worker = Worker::new(bus.clone(), Arc::default(), Box::new(|| {}));
-    worker.command(AudioCommand::SetEcho(true));
-    bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
-    bus.answer(&["pactl", "get-default-sink"], "echo-cancel-sink\n");
-    bus.answer(&["pactl", "get-default-source"], "echo-cancel-source\n");
-    (bus, worker)
-}
-
-/// The defaults that switching echo cancellation off sets; nothing taken is held afterwards.
-fn given_back(bus: &FakeBus, worker: &mut Worker) -> Vec<Vec<String>> {
-    let before = bus.calls().len();
-    worker.command(AudioCommand::SetEcho(false));
-    assert_eq!((&worker.previous_sink, &worker.previous_source), (&None, &None));
-    bus.calls()[before..].iter().filter(|call| call[1].starts_with("set-default-")).cloned().collect()
-}
-
+/// The device in use before the switch may be the server's own pick: it is not written down as the person's choice (P497). Neither is
+/// anything else, whatever the default is when the switch goes off.
 #[test]
-fn echo_off_gives_both_devices_back() {
-    let (bus, mut worker) = echo_on();
-    assert_eq!(given_back(&bus, &mut worker), argv(&[
-        &["pactl", "set-default-source", "mic"],
-        &["pactl", "set-default-sink", "speakers"],
-    ]));
-}
-
-#[test]
-fn echo_off_leaves_an_output_chosen_since() {
-    let (bus, mut worker) = echo_on();
-    worker.command(AudioCommand::SetSink("headphones".into()));
-    bus.answer(&["pactl", "get-default-sink"], "headphones\n");
-    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-source", "mic"]]));
-}
-
-#[test]
-fn echo_off_leaves_a_microphone_chosen_since() {
-    let (bus, mut worker) = echo_on();
-    worker.command(AudioCommand::SetSource("headset".into()));
-    bus.answer(&["pactl", "get-default-source"], "headset\n");
-    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-sink", "speakers"]]));
-}
-
-#[test]
-fn echo_off_takes_nothing_over_a_default_the_server_did_not_name() {
-    let (bus, mut worker) = echo_on();
-    // the name kept from before is the panel's own: it is not an answer
-    worker.read_devices();
-    bus.fail(&["pactl", "get-default-sink"], "no server");
-    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-source", "mic"]]));
+fn echo_off_chooses_no_device() {
+    for (sink, source) in [("echo-cancel-sink", "echo-cancel-source"), ("headphones", "echo-cancel-source"), ("headphones", "headset")] {
+        let bus = Arc::new(FakeBus::default());
+        bus.answer(&["pactl", "get-default-sink"], "speakers\n");
+        bus.answer(&["pactl", "get-default-source"], "mic\n");
+        let mut worker = Worker::new(bus.clone(), Arc::default(), Box::new(|| {}));
+        worker.command(AudioCommand::SetEcho(true));
+        bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
+        bus.answer(&["pactl", "get-default-sink"], sink);
+        bus.answer(&["pactl", "get-default-source"], source);
+        let before = bus.calls().len();
+        worker.command(AudioCommand::SetEcho(false));
+        assert_eq!(bus.calls()[before..], argv(&[&["pactl", "list", "short", "modules"], &["pactl", "unload-module", "11"]]), "{sink} {source}");
+    }
 }
 
 #[test]

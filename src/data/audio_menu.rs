@@ -124,13 +124,13 @@ struct Worker {
     bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>,
     wake: Box<dyn Fn() + Send>, snapshot: AudioMenuSnapshot,
     errors: HashMap<&'static str, String>, visible: bool,
-    previous_sink: Option<String>, previous_source: Option<String>, mute_control: Option<MuteControl>,
+    mute_control: Option<MuteControl>,
 }
 
 impl Worker {
     fn new(bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
         Self { bus, latest, wake, snapshot: AudioMenuSnapshot::default(), errors: HashMap::new(), visible: false,
-            previous_sink: None, previous_source: None, mute_control: None }
+            mute_control: None }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -236,6 +236,11 @@ impl Worker {
     /// `apply_echo`: list modules, load only if absent, then select both virtual defaults. `asked` = the person has just
     /// flipped the switch. Without it (a new connection) the defaults are selected only when this call loaded the module:
     /// a module that was already there (the panel restarted, not the server) leaves the person's choice of devices alone.
+    ///
+    /// Switching off only unloads the module. Which device is the default after that is WirePlumber's business: it keeps the person's
+    /// choices in their order, so with the panel's device gone the last chosen one that is there comes back, and with nothing chosen
+    /// the default goes by priority, as before the switch. A `set-default-*` with the device that was in use would write the server's own
+    /// pick down as a choice of the person, and a device plugged in later would never take the sound (P497).
     fn apply_echo(&mut self, asked: bool) {
         // the wish is known also while the server does not answer
         let wish = self.read_echo_wish();
@@ -245,8 +250,6 @@ impl Worker {
         if on {
             let load = loaded.is_empty();
             let take = asked || load;
-            // read before the module is there, and with the menu closed too: the last picture of the menu may be old
-            if take { self.read_default_sink(); self.read_default_source(); }
             if load && self.run_command("load-echo", "pactl", &[
                     "load-module", "module-echo-cancel", "aec_method=webrtc",
                     ECHO_SOURCE_ARG, "sink_name=echo-cancel-sink",
@@ -255,33 +258,15 @@ impl Worker {
                 ]).is_none() { return; }
             self.snapshot.echo = Some(true);
             if take {
-                // what switching off gives back is what is taken here. A default that is the panel's own device was taken before; and after
-                // a restart of the server the default is the server's own pick while the chosen device is still not given back
-                let taken = |held: &mut Option<String>, name: &str, own: &str| {
-                    if !name.is_empty() && name != own && (asked || held.is_none()) { *held = Some(name.to_string()); }
-                };
-                taken(&mut self.previous_sink, &self.snapshot.default_sink, ECHO_SINK);
-                taken(&mut self.previous_source, &self.snapshot.default_source, ECHO_SOURCE);
                 let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", ECHO_SOURCE]);
                 let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", ECHO_SINK]);
             }
         } else {
-            // Asked before the module goes: the server picks another default when it does. What was taken is given back only while
-            // the panel's own device is still the default: any other one was chosen since and stays. Without an answer the choice is
-            // not known, so nothing is changed. What was taken is forgotten in every case.
-            let source = self.previous_source.take().filter(|_| self.read_default_source().as_deref() == Some(ECHO_SOURCE));
-            let sink = self.previous_sink.take().filter(|_| self.read_default_sink().as_deref() == Some(ECHO_SINK));
             let mut left = false;
             for module in &loaded {
                 left |= self.run_command("unload-echo", "pactl", &["unload-module", module]).is_none();
             }
             self.snapshot.echo = Some(left);
-            if let Some(source) = source {
-                let _ = self.run_command("echo-restore-source", "pactl", &["set-default-source", &source]);
-            }
-            if let Some(sink) = sink {
-                let _ = self.run_command("echo-restore-sink", "pactl", &["set-default-sink", &sink]);
-            }
         }
     }
 
@@ -485,7 +470,7 @@ mod device_event_tests {
     }
 
     #[test]
-    fn echo_restores_defaults_and_does_not_select_virtual_devices_on_load_failure() {
+    fn echo_selects_its_devices_only_when_the_module_is_there_and_off_leaves_the_choice_to_the_server() {
         let bus = Arc::new(FakeBus::new());
         let mut w = worker(Arc::clone(&bus));
         w.handle(Message::Visible(true));
@@ -504,8 +489,7 @@ mod device_event_tests {
         }
         w.command(AudioCommand::SetEcho(false));
         let s = bus.state.lock().unwrap();
-        assert_eq!((&*s.sink, &*s.source), ("speakers", "microphone"));
-        assert!(!s.loaded);
+        assert_eq!((s.selected, s.loaded), (1, false), "the output was chosen once, by switching on");
     }
 
     #[test]
@@ -610,34 +594,6 @@ mod device_event_tests {
         w.command(AudioCommand::SetEcho(true));
         w.publish();
         assert_eq!(*seen.lock().unwrap(), [(true, None, false), (true, Some(true), false)]);
-    }
-
-    #[test]
-    fn switching_off_gives_back_the_devices_that_were_there_when_the_module_took_them() {
-        let bus = Arc::new(FakeBus::new());
-        bus.state.lock().unwrap().fail_load = true;
-        let mut w = worker(Arc::clone(&bus));
-        w.handle(Message::Visible(true));
-        w.command(AudioCommand::SetEcho(true));
-        // the module is refused; the person picks other devices, with the menu closed; a new connection takes them
-        w.handle(Message::Visible(false));
-        {
-            let mut s = bus.state.lock().unwrap();
-            (s.sink, s.source, s.fail_load) = ("headphones".into(), "headset".into(), false);
-        }
-        w.handle(Message::Connected);
-        assert_eq!(bus.state.lock().unwrap().sink, "echo-cancel-sink");
-        // the server is restarted and picks a device by itself until the module is there again
-        {
-            let mut s = bus.state.lock().unwrap();
-            (s.loaded, s.sink, s.source) = (false, "hdmi".into(), "webcam".into());
-        }
-        w.handle(Message::Connected);
-        // asked for once more: the panel's own device is no device to give back
-        w.command(AudioCommand::SetEcho(true));
-        w.command(AudioCommand::SetEcho(false));
-        let s = bus.state.lock().unwrap();
-        assert_eq!((&*s.sink, &*s.source), ("headphones", "headset"));
     }
 
     #[test]
