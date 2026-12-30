@@ -3,8 +3,8 @@
 //! No plasmashell stands in: the test watches the name the listener takes in every session, `org.sky.KickoffHost`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use sky_testbus::TestBus;
 use sky_panel::dbus::plasmashell::{self, Config};
@@ -15,17 +15,22 @@ fn connect(d: &TestBus) -> Connection {
     sky_panel::dbus::connect(&d.address().parse().expect("address")).expect("connect")
 }
 
-/// The test's own wait (not the panel's): the name has an owner on this bus within five seconds.
+const NAME: &str = "org.sky.KickoffHost";
+
+/// The name has an owner on this bus: it has one already, or the bus's own signal says that it got one. The signal is subscribed to
+/// before the question, so an owner that comes between the two is not missed. The bound only turns a name that never comes into a
+/// failure.
 fn name_appears(conn: &Connection) -> bool {
     let dbus = DBusProxy::new(conn).expect("proxy");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if dbus.name_has_owner("org.sky.KickoffHost".try_into().expect("name")).unwrap_or(false) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let mut changes = dbus.receive_name_owner_changed_with_args(&[(0, NAME)]).expect("the bus takes the subscription");
+    if dbus.name_has_owner(NAME.try_into().expect("name")).expect("the bus answers") {
+        return true;
     }
-    false
+    let (tx, owned) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(changes.any(|change| change.args().expect("the signal's arguments").new_owner().is_some()));
+    });
+    owned.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
 }
 
 #[test]
