@@ -34,13 +34,15 @@ struct Fake {
     hold_power: Mutex<Option<mpsc::Receiver<()>>>,
     hold_pair: Mutex<Option<mpsc::Receiver<()>>>,
     actions: Mutex<Vec<BtAction>>,
+    /// The event of every action that reached the fake.
+    acted: Condvar,
     /// The error every action of this kind answers with.
     fail: Mutex<Failing>,
 }
 
 impl Fake {
     fn new(data: BtData) -> Arc<Fake> {
-        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), asked: Mutex::new(Asked::default()), asked_more: Condvar::new(), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), fail: Mutex::new(None) })
+        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), asked: Mutex::new(Asked::default()), asked_more: Condvar::new(), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), acted: Condvar::new(), fail: Mutex::new(None) })
     }
     fn actions(&self) -> Vec<BtAction> {
         self.actions.lock().unwrap().clone()
@@ -97,6 +99,7 @@ impl BtBus for Fake {
             self.data.lock().unwrap().receive = Some(mode);
         }
         self.actions.lock().unwrap().push(action);
+        self.acted.notify_all();
         if power && let Some(release) = self.hold_power.lock().unwrap().take() { let _ = release.recv(); }
         if pair && let Some(release) = self.hold_pair.lock().unwrap().take() { let _ = release.recv(); }
         failed.map_or(Ok(()), Err)
@@ -253,14 +256,12 @@ fn wait_for(menu: &Menu, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot 
 }
 
 fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
-    for _ in 0..200 {
-        let a = fake.actions();
-        if a.len() >= count {
-            return a;
-        }
-        thread::sleep(Duration::from_millis(5));
+    let (actions, waited) = fake.acted.wait_timeout_while(fake.actions.lock().unwrap(), LIMIT, |actions| actions.len() < count).unwrap();
+    drop(actions);
+    if waited.timed_out() {
+        panic!("only {:?}", fake.actions());
     }
-    panic!("only {:?}", fake.actions());
+    fake.actions()
 }
 
 /// `device_rows`: connected, paired, discovered; by name without regard to case.
