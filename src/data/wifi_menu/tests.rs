@@ -151,8 +151,8 @@ struct Fake {
     rekey_error: Option<String>,
     /// what saving a trial profile is refused with
     persist_error: Option<String>,
-    /// how many times the worker asked which profile a device is activating
-    activating_asked: std::sync::atomic::AtomicUsize,
+    /// how many times the worker asked which profile a device is activating, and the event of each question
+    activating_asked: (Mutex<usize>, Condvar),
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -180,7 +180,7 @@ impl Fake {
             secrets_asked: Mutex::new(Vec::new()),
             rekey_error: None,
             persist_error: None,
-            activating_asked: std::sync::atomic::AtomicUsize::new(0),
+            activating_asked: (Mutex::new(0), Condvar::new()),
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -231,16 +231,12 @@ impl Fake {
     fn state(&self, data: NmData, new: u32, old: u32, reason: u32) {
         *self.data.lock().unwrap() = data;
         let event = self.event();
-        let asked = self.activating_asked.load(std::sync::atomic::Ordering::SeqCst);
+        let asked = *self.activating_asked.0.lock().unwrap();
         event.send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
         // at prepare the worker asks which profile is activating. NetworkManager holds that answer for the whole activation; the
         // fake's lasts until the test's next step, which therefore waits for the question (a row reads "connecting" before it)
         if new == 40 {
-            let limit = std::time::Instant::now() + Duration::from_secs(10);
-            while self.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == asked {
-                assert!(std::time::Instant::now() < limit, "the worker did not ask which profile is activating");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.wait_activating_asked(asked + 1);
         }
     }
     /// wpa_supplicant says something about the interface `wlan0`.
@@ -267,6 +263,17 @@ impl Fake {
     fn wait_scans(&self, n: usize) -> usize {
         let seen = self.scans_seen.0.lock().unwrap();
         *self.scans_seen.1.wait_timeout_while(seen, Duration::from_secs(10), |seen| *seen < n).unwrap().0
+    }
+    /// Block until the worker has asked `n` times which profile a device is activating (it asks when it handles a state event);
+    /// the bound only turns a missing question into a failure.
+    fn wait_activating_asked(&self, n: usize) {
+        let asked = self.activating_asked.0.lock().unwrap();
+        let (asked, waited) = self.activating_asked.1.wait_timeout_while(asked, Duration::from_secs(10), |asked| *asked < n).unwrap();
+        if waited.timed_out() {
+            let count = *asked;
+            drop(asked);
+            panic!("the worker asked {count} times, {n} awaited");
+        }
     }
     /// Block until a `read` answered with the first device's `last_scan_ms` equal to `age`.
     fn wait_read_with_scan_age(&self, age: i64) {
@@ -347,7 +354,8 @@ impl NmBus for Fake {
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
         let answer = self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone()));
-        self.activating_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.activating_asked.0.lock().unwrap() += 1;
+        self.activating_asked.1.notify_all();
         Ok(answer)
     }
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
@@ -1463,7 +1471,7 @@ fn a_failure_while_the_menu_is_closed_is_shown_on_the_next_open() {
     wait_for(&handle, |s| s.rows.len() == 3);
     fake.state(trying(fixture(), "Beta").tap(|d| d.actives[0].connection_path = "/C/2".into()), 40, 30, 0);
     // the worker looks at what is activating when the device enters prepare, before the failure replaces the picture
-    while fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+    fake.wait_activating_asked(1);
     fake.fail(fixture(), 5);
     std::thread::sleep(Duration::from_millis(50));
     handle.set_menu(MenuState::Open);
@@ -1656,7 +1664,7 @@ fn a_refusal_while_the_menu_is_closed_reads_what_the_last_picture_lacks() {
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
     wait_for(&handle, |s| !s.rows.is_empty());
     fake.state(beta_going(40), 40, 30, 0);
-    while fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+    fake.wait_activating_asked(1);
     fake.wpa(WpaFact::State("authenticating".into()));
     fake.wpa(WpaFact::AuthStatus(0));
     fake.wpa(WpaFact::AuthStatus(1));
@@ -1761,12 +1769,7 @@ fn an_own_activation_that_failed_before_the_answer_is_the_attempts_failure() {
     wait_actions(&fake, 1);
     fake.state(trying(fixture(), "Alpha"), 40, 30, 0);
     // the worker reads which activation the device started when it sees prepare: the end comes only after that read
-    for _ in 0..100 {
-        if fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    fake.wait_activating_asked(1);
     fake.fail(fixture(), 53);
     std::thread::sleep(Duration::from_millis(100));
     fake.release();
@@ -1803,17 +1806,6 @@ fn actions_reach_network_manager_in_the_order_they_were_issued() {
     assert!(matches!(&actions[1], NmAction::Activate { connection, .. } if connection == "/C/1"), "{actions:?}");
 }
 
-/// Wait until the worker has asked which profile the device activates `n` times (it reads it when it handles a state event).
-fn wait_activating_asked(fake: &Fake, n: usize) {
-    for _ in 0..200 {
-        if fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) >= n {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("the worker asked {} times", fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst));
-}
-
 /// The fixture with the device in `state` and no active connection (the property is not there when it is read).
 fn nothing_active(state: u32) -> NmData {
     let mut data = fixture();
@@ -1836,7 +1828,7 @@ fn an_empty_read_at_prepare_after_the_answer_is_confirmed_at_a_later_state() {
     wait_actions(&fake, 1);
     std::thread::sleep(Duration::from_millis(100));
     fake.state(nothing_active(40), 40, 30, 0);
-    wait_activating_asked(&fake, 1);
+    fake.wait_activating_asked(1);
     let trial = trying(fixture(), "Alpha");
     fake.state(trial.clone(), 50, 40, 0);
     fake.state(connected(trial), 100, 90, 0);
@@ -1852,7 +1844,7 @@ fn an_empty_read_at_prepare_before_the_answer_is_confirmed_by_the_answer() {
     handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
     wait_actions(&fake, 1);
     fake.state(nothing_active(40), 40, 30, 0);
-    wait_activating_asked(&fake, 1);
+    fake.wait_activating_asked(1);
     fake.state(connected(trying(fixture(), "Alpha")), 100, 90, 0);
     std::thread::sleep(Duration::from_millis(100));
     fake.release();
@@ -1868,10 +1860,10 @@ fn the_answer_of_the_call_asks_the_device_when_nothing_was_seen() {
     handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
     wait_actions(&fake, 1);
     fake.state(nothing_active(40), 40, 30, 0);
-    wait_activating_asked(&fake, 1);
+    fake.wait_activating_asked(1);
     // the activation is now there (own path), the device is at 100 by the last event it gave
     fake.state(nothing_active(100), 100, 90, 0);
-    wait_activating_asked(&fake, 2);
+    fake.wait_activating_asked(2);
     *fake.data.lock().unwrap() = connected(trying(fixture(), "Alpha"));
     fake.release();
     assert_persisted_trial(&fake);
