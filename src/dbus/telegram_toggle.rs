@@ -1,10 +1,24 @@
 //! The left click on the Telegram indicator, whatever other windows Telegram has open: the translation of
 //! `desktop-hosts/spectre/bin/sky-telegram-toggle` (plan SMALL-P 4, task T-TG), now code of the panel (the dock was its only caller).
 //!
-//! A one-shot KWin script ([`super::kwin_oneshot`]) shows and focuses the Telegram window (KWin switches to its desktop), minimises it
-//! when it is the active one, and reports `none` / `shown` / `hid` back over D-Bus to `Report(s)` of `/org/sky/TelegramToggle`
-//! (`org.sky.TelegramToggle`) on the connection that loaded it. `none`, or no report, makes the panel start Telegram (a running client that
-//! sits in its tray with no window is woken by the second start).
+//! A one-shot KWin script ([`super::kwin_oneshot`]) shows and focuses Telegram's main window, the one with the chats (KWin switches to its
+//! desktop), minimises it when it is the active one, and reports `none` / `shown` / `hid` back over D-Bus to `Report(s)` of
+//! `/org/sky/TelegramToggle` (`org.sky.TelegramToggle`) on the connection that loaded it. `none`, or no report, makes the panel start
+//! Telegram (a running client whose main window is closed to the tray shows it on the second start).
+//!
+//! Which window is the main one: the Telegram window whose title starts with «Telegram», else the Telegram window that is kept out of the
+//! task list (`skipTaskbar`, set by the desktop's KWin script `sky-windows`; by the same mark the dock leaves the window out of the
+//! indicator's rows). Neither found is `none`, and Telegram itself brings its main window. The title alone is not enough: with a chat open
+//! it is the chat's name, and a call window is titled with the other person's name, so the two can be equal; the app id is the same for all
+//! of them. The place in KWin's list is no reason to take a window: a main window closed to the tray is not in the list at all, and shown
+//! again it is a new window at the end, behind a call that is still open.
+//!
+//! Known limits of the rule:
+//! - Telegram sits in its tray with no window and a call comes in: the call is Telegram's first window, `sky-windows` marks it as the main
+//!   one, and the toggle takes the call. The wrong mark is made there; the panel has nothing to tell it by.
+//! - A main window without the mark is known by its title only: with a chat open the click starts Telegram, which shows the window, and
+//!   never hides it. That is any desktop that sets no such mark, and also a main window shown again from the tray while a call was open
+//!   (`sky-windows` marks a window only when Telegram has no other).
 //!
 //! The run is one short thread with its own blocking session connection ([`spawn`]): the unique name the script reports to belongs to
 //! this run, as it belonged to the original's process. The wait for the report is the original's 4 s (`GLib.timeout_add_seconds(4,
@@ -26,11 +40,14 @@ pub const REPORT_WAIT: Duration = Duration::from_secs(4);
 /// The program started on `none` or no answer (line 72).
 pub const TELEGRAM: &str = "Telegram";
 
-/// `SCRIPT` (lines 14-24), `%(name)s` = the unique name of the connection that loaded it.
+/// `SCRIPT` (lines 14-24), `%(name)s` = the unique name of the connection that loaded it. One line differs from the original since
+/// 30.12.2026, the choice of `main`: the original fell back to the first Telegram window of the list (`|| list[0]`), which is the call when
+/// the main window is closed to the tray or was opened after it, so the click minimised and restored the call and never reached the chats.
+/// Now the fallback is the window out of the task list, and without one the state stays `none`.
 const SCRIPT: &str = r#"
 const wanted = /telegram/i;
 const list = workspace.windowList().filter(w => w.normalWindow && wanted.test(w.resourceClass + " " + w.resourceName + " " + w.desktopFileName));
-const main = list.find(w => /^Telegram/.test(w.caption)) || list[0];
+const main = list.find(w => /^Telegram/.test(w.caption)) || list.find(w => w.skipTaskbar);
 let state = "none";
 if (main) {
     if (main.active) { main.minimized = true; state = "hid"; }
@@ -46,7 +63,7 @@ pub enum Toggled {
     Shown,
     /// the active window was minimised
     Hid,
-    /// the script found no window
+    /// the script found no main window
     None,
     /// no report within the wait, or a KWin call failed (`result` has no state, line 62)
     NoAnswer,
@@ -263,8 +280,21 @@ mod tests {
         assert!(s.starts_with("\nconst wanted = /telegram/i;\n"));
         assert!(s.ends_with("callDBus(\":1.42\", \"/org/sky/TelegramToggle\", \"org.sky.TelegramToggle\", \"Report\", state);\n"));
         assert!(!s.contains("%(name)s"));
-        assert!(s.contains("const main = list.find(w => /^Telegram/.test(w.caption)) || list[0];"));
+        assert!(s.contains(MAIN_WINDOW_RULE), "{s}");
         assert_eq!(s.lines().count(), 10);
+    }
+
+    /// The line of the script that picks the window: by the title, else by the mark «out of the task list».
+    const MAIN_WINDOW_RULE: &str = "\nconst main = list.find(w => /^Telegram/.test(w.caption)) || list.find(w => w.skipTaskbar);\n";
+
+    /// A call window alone in the list must come out as `none`: its place in the list says nothing about what it is. The text of the
+    /// rule is what is checked here, `cargo test` has no KWin to run it in.
+    #[test]
+    fn the_script_never_takes_a_window_by_its_place_in_the_list() {
+        let s = script(":1.42");
+        assert!(!s.contains("list[0]"), "{s}");
+        assert_eq!(s.matches("const main = ").count(), 1);
+        assert!(s.contains(MAIN_WINDOW_RULE), "{s}");
     }
 
     #[test]
