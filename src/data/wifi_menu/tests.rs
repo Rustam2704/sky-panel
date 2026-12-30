@@ -129,6 +129,8 @@ struct Fake {
     fail_next_subscription: std::sync::atomic::AtomicBool,
     data: Mutex<NmData>,
     actions: Mutex<Vec<NmAction>>,
+    /// the event of every action that reached the fake
+    acted: Condvar,
     gate: (Mutex<bool>, Condvar),
     block_first: bool,
     /// the blocked first action answers with the active connection it started instead of an error
@@ -167,6 +169,7 @@ impl Fake {
             fail_next_subscription: std::sync::atomic::AtomicBool::new(false),
             data: Mutex::new(data),
             actions: Mutex::new(Vec::new()),
+            acted: Condvar::new(),
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
             block_ok: false,
@@ -312,6 +315,7 @@ impl NmBus for Fake {
         actions.push(action);
         let first = !scan && actions.iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).count() == 1;
         drop(actions);
+        self.acted.notify_all();
         if self.panic_first && first {
             panic!("the fake bus dies in its first call");
         }
@@ -443,14 +447,14 @@ fn wait_for(handle: &WifiHandle, predicate: impl Fn(&WifiSnapshot) -> bool) -> W
 }
 /// `handler.cpp:207-751`: wait for fake action dispatch.
 fn wait_actions(fake: &Fake, count: usize) -> Vec<NmAction> {
-    for _ in 0..100 {
-        let a = fake.actions();
-        if a.len() >= count {
-            return a;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // the scans are not counted, as in `Fake::actions`
+    let asked_for = |actions: &[NmAction]| actions.iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).count();
+    let (actions, waited) = fake.acted.wait_timeout_while(fake.actions.lock().unwrap(), Duration::from_secs(10), |actions| asked_for(actions) < count).unwrap();
+    drop(actions);
+    if waited.timed_out() {
+        panic!("action count was {}", fake.actions().len());
     }
-    panic!("action count was {}", fake.actions().len())
+    fake.actions()
 }
 
 /// `appletproxymodel.cpp:27-124`: active, saved, timestamp, signal, filter.
