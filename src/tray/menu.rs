@@ -281,9 +281,8 @@ impl MenuView {
             self.stack.pop();
         }
         self.rebuild_rows();
-        if self.hover.is_some_and(|h| h >= self.rows.len()) {
-            self.hover = None;
-        }
+        // the rows are others: the light stays only on one that can be lit
+        self.set_hover(self.hover);
     }
 
     fn rebuild_rows(&mut self) {
@@ -923,6 +922,21 @@ mod tests {
         v.apply(0, MenuItem { id: 0, enabled: true, visible: true, children: vec![leaf(2, "Open")], ..MenuItem::default() });
         assert_eq!(v.depth(), 0, "the submenu is gone: back to the top");
         assert_eq!(v.rows(), [Row::Item(leaf(2, "Open"))]);
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_lit_loses_the_light_when_the_menu_changes_under_it() {
+        let menu = |children: Vec<MenuItem>| MenuItem { id: 0, enabled: true, visible: true, children, ..MenuItem::default() };
+        let lit_after = |children: Vec<MenuItem>| {
+            let mut v = MenuView::new(menu(vec![leaf(1, "a"), leaf(2, "b"), leaf(3, "c")]));
+            assert!(v.set_hover(Some(2)));
+            v.apply(0, menu(children));
+            v.hover()
+        };
+        assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), MenuItem { enabled: false, ..leaf(3, "c") }]), None, "disabled now");
+        assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), sep(4), leaf(3, "c")]), None, "a separator now");
+        assert_eq!(lit_after(vec![leaf(1, "a")]), None, "no such row now");
+        assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), leaf(3, "renamed")]), Some(2), "still an entry");
     }
 
     #[test]
