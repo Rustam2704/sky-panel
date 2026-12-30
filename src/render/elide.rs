@@ -5,6 +5,12 @@
 /// many characters, so more of them are never laid out (P4-3).
 pub const ELIDE_INPUT_MAX: usize = 512;
 
+/// The part of a text from another program that can ever be laid out: its first `ELIDE_INPUT_MAX + 1` characters. The one past
+/// the limit is kept, so that [`elide_right`] still sees a cut text and ends it with the ellipsis.
+pub fn bounded(text: &str) -> &str {
+    text.char_indices().nth(ELIDE_INPUT_MAX + 1).map_or(text, |(at, _)| &text[..at])
+}
+
 /// `text` if it fits `max` logical px, else the longest prefix whose text with a trailing `…` fits (the bare `…` is the floor).
 ///
 /// `measure` gives the width of a line. The longest prefix is found by halving, so a long text costs a handful of layouts, not
@@ -61,5 +67,18 @@ mod tests {
     fn a_text_longer_than_the_input_bound_is_cut_there() {
         let long = "w".repeat(100_000);
         assert_eq!(elide_right(&long, 1.0e9, width).chars().count(), ELIDE_INPUT_MAX + 1);
+    }
+
+    #[test]
+    fn bounded_keeps_one_character_past_the_input_bound() {
+        for n in [0, ELIDE_INPUT_MAX, ELIDE_INPUT_MAX + 1] {
+            let text = "ä".repeat(n);
+            assert_eq!(bounded(&text), text, "{n} characters");
+        }
+        let long = "ä".repeat(600);
+        assert_eq!(bounded(&long), "ä".repeat(ELIDE_INPUT_MAX + 1));
+        let painted = elide_right(bounded(&long), 1.0e9, width);
+        assert_eq!(painted, elide_right(&long, 1.0e9, width));
+        assert_eq!(painted, "ä".repeat(ELIDE_INPUT_MAX) + "…");
     }
 }

@@ -23,7 +23,7 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, 
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::grid::Look;
-use crate::render::elide::elide_right;
+use crate::render::elide::{bounded, elide_right};
 use crate::render::text::{Raster, TextEngine, TextStyle};
 use crate::settings::{FcMatch, SystemFcMatch};
 
@@ -145,7 +145,7 @@ fn item_from(id: i32, props: &HashMap<String, Value<'static>>, children: Vec<Men
     };
     MenuItem {
         id,
-        label: strip_mnemonic(&text("label")),
+        label: bounded(&strip_mnemonic(&text("label"))).to_string(),
         enabled: flag("enabled", true),
         visible: flag("visible", true),
         separator: text("type") == "separator",
@@ -795,6 +795,21 @@ mod tests {
         let tree = layout_from_body(&msg.body()).expect("understood");
         assert_eq!(tree.id, 0);
         assert_eq!(tree.children.iter().map(|c| (c.id, c.label.as_str())).collect::<Vec<_>>(), [(1, "Open"), (2, "Quit")]);
+    }
+
+    #[test]
+    fn a_label_is_bounded_where_it_enters_the_menu() {
+        let child = |id: i32, label: &str| {
+            let mut props: HashMap<String, OwnedValue> = HashMap::new();
+            props.insert("label".into(), OwnedValue::try_from(Value::from(label)).expect("label"));
+            OwnedValue::try_from(Value::Structure(Structure::from((id, props, Vec::<OwnedValue>::new())))).expect("child")
+        };
+        let long = "w".repeat(100_000);
+        let body = (7u32, (0i32, HashMap::<String, OwnedValue>::new(), vec![child(1, &long), child(2, "_Open")]));
+        let msg = zbus::Message::signal("/Menu", "com.canonical.dbusmenu", "X").expect("signal").build(&body).expect("message");
+        let tree = layout_from_body(&msg.body()).expect("understood");
+        assert_eq!(tree.children[0].label.chars().count(), ELIDE_INPUT_MAX + 1);
+        assert_eq!(tree.children[1].label, "Open");
     }
 
     #[test]
