@@ -1,40 +1,80 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Condvar, MutexGuard};
+
+/// How long a test waits for an event before it fails; never the thing waited for.
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// Which actions fail, and with what.
 type Failing = Option<(fn(&BtAction) -> bool, String)>;
 
+/// What the worker has asked of the fake so far, and the subscription it has now.
+#[derive(Default)]
+struct Asked {
+    /// Every `subscribe`, a refused one too.
+    subscriptions: usize,
+    reads: usize,
+    /// The subscription that takes signals. It is stored together with its number, and it is gone the moment a test ends it: the
+    /// next signal waits for the next subscription.
+    live: Option<Live>,
+}
+
+struct Live {
+    events: mpsc::Sender<BtEvent>,
+    end: mpsc::Sender<()>,
+}
+
 struct Fake {
     data: Mutex<BtData>,
     read_error: Mutex<Option<String>>,
-    subscriptions: AtomicUsize,
-    subscriber_end: Mutex<Option<mpsc::Sender<()>>>,
+    asked: Mutex<Asked>,
+    /// The event of every change of `asked`.
+    asked_more: Condvar,
     fail_next_subscription: std::sync::atomic::AtomicBool,
     hold_power: Mutex<Option<mpsc::Receiver<()>>>,
     hold_pair: Mutex<Option<mpsc::Receiver<()>>>,
     actions: Mutex<Vec<BtAction>>,
-    events: Mutex<Option<mpsc::Sender<BtEvent>>>,
-    reads: AtomicUsize,
     /// The error every action of this kind answers with.
     fail: Mutex<Failing>,
 }
 
 impl Fake {
     fn new(data: BtData) -> Arc<Fake> {
-        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), subscriptions: AtomicUsize::new(0), subscriber_end: Mutex::new(None), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
+        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), asked: Mutex::new(Asked::default()), asked_more: Condvar::new(), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), fail: Mutex::new(None) })
     }
     fn actions(&self) -> Vec<BtAction> {
         self.actions.lock().unwrap().clone()
     }
-    fn send(&self, event: BtEvent) {
-        for _ in 0..200 {
-            if let Some(tx) = self.events.lock().unwrap().as_ref() {
-                tx.send(event).unwrap();
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
+    fn subscriptions(&self) -> usize {
+        self.asked.lock().unwrap().subscriptions
+    }
+    fn reads(&self) -> usize {
+        self.asked.lock().unwrap().reads
+    }
+    /// Wait until the worker has asked for this much.
+    fn wait_asked(&self, what: &str, enough: impl Fn(&Asked) -> bool) -> MutexGuard<'_, Asked> {
+        let (asked, waited) = self.asked_more.wait_timeout_while(self.asked.lock().unwrap(), LIMIT, |asked| !enough(asked)).unwrap();
+        if waited.timed_out() {
+            let (subscriptions, reads) = (asked.subscriptions, asked.reads);
+            drop(asked);
+            panic!("no {what} came: {subscriptions} subscriptions, {reads} reads");
         }
-        panic!("the worker never subscribed");
+        asked
+    }
+    /// Wait until the worker has asked for its subscription number `count`, taken or refused.
+    fn wait_subscriptions(&self, count: usize) {
+        drop(self.wait_asked("further subscription", |asked| asked.subscriptions >= count));
+    }
+    fn wait_reads_above(&self, count: usize) {
+        drop(self.wait_asked("further read", |asked| asked.reads > count));
+    }
+    /// End the worker's subscription, the one it has or is about to make.
+    fn end_subscription(&self) {
+        let live = self.wait_asked("subscription to end", |asked| asked.live.is_some()).live.take().unwrap();
+        live.end.send(()).unwrap();
+    }
+    fn send(&self, event: BtEvent) {
+        self.wait_asked("subscription to signal", |asked| asked.live.is_some()).live.as_ref().unwrap().events.send(event).unwrap();
     }
     fn change(&self, data: BtData) {
         *self.data.lock().unwrap() = data;
@@ -44,7 +84,8 @@ impl Fake {
 
 impl BtBus for Fake {
     fn read(&self) -> Result<BtData, String> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.asked.lock().unwrap().reads += 1;
+        self.asked_more.notify_all();
         if let Some(error) = self.read_error.lock().unwrap().clone() { return Err(error); }
         Ok(self.data.lock().unwrap().clone())
     }
@@ -61,12 +102,15 @@ impl BtBus for Fake {
         failed.map_or(Ok(()), Err)
     }
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
-        self.subscriptions.fetch_add(1, Ordering::SeqCst);
-        if self.fail_next_subscription.swap(false, Ordering::SeqCst) { return Err("subscriber failed".into()); }
-        let (end, rx) = mpsc::channel();
-        *self.subscriber_end.lock().unwrap() = Some(end);
-        *self.events.lock().unwrap() = Some(events);
-        rx.recv().map_err(|error| error.to_string())?;
+        let refused = self.fail_next_subscription.swap(false, Ordering::SeqCst);
+        let (end, ended) = mpsc::channel();
+        let mut asked = self.asked.lock().unwrap();
+        asked.subscriptions += 1;
+        if !refused { asked.live = Some(Live { events, end }); }
+        drop(asked);
+        self.asked_more.notify_all();
+        if refused { return Err("subscriber failed".into()); }
+        ended.recv().map_err(|error| error.to_string())?;
         Err("subscriber ended".into())
     }
 }
@@ -97,29 +141,20 @@ fn bluetooth_read_error_clears_old_devices_and_reports_error() {
 fn ended_bluetooth_subscriber_restarts_then_retries_after_reopen() {
     let (fake, handle) = open(fixture());
     wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
-    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
-    for _ in 0..200 {
-        if fake.subscriptions.load(Ordering::SeqCst) >= 2 { break; }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 2);
-    let reads = fake.reads.load(Ordering::SeqCst);
+    fake.end_subscription();
+    fake.wait_subscriptions(2);
+    assert_eq!(fake.subscriptions(), 2);
+    let reads = fake.reads();
     fake.change(fixture());
-    for _ in 0..200 {
-        if fake.reads.load(Ordering::SeqCst) > reads { break; }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(fake.reads.load(Ordering::SeqCst) > reads);
+    fake.wait_reads_above(reads);
+    assert!(fake.reads() > reads);
     fake.fail_next_subscription.store(true, Ordering::SeqCst);
-    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
+    fake.end_subscription();
     wait_for(&handle, |snapshot| !snapshot.available);
     handle.set_visible(false);
     handle.set_visible(true);
-    for _ in 0..200 {
-        if fake.subscriptions.load(Ordering::SeqCst) >= 4 { break; }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 4);
+    fake.wait_subscriptions(4);
+    assert_eq!(fake.subscriptions(), 4);
     fake.change(fixture());
     wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
 }
@@ -156,22 +191,65 @@ fn receive_mode_is_published_changed_and_absent_when_unavailable() {
     assert_eq!(fake.actions().len(), 1, "an unavailable receiver cannot be changed");
 }
 
-fn open(data: BtData) -> (Arc<Fake>, BtHandle) {
+/// The event of the model's snapshots: the model calls its `wake` when a new one is there to be read.
+#[derive(Default)]
+struct Published {
+    count: Mutex<usize>,
+    more: Condvar,
+}
+
+impl Published {
+    fn wake(self: &Arc<Self>) -> impl Fn() + Send + Sync + 'static {
+        let published = Arc::clone(self);
+        move || {
+            *published.count.lock().unwrap() += 1;
+            published.more.notify_all();
+        }
+    }
+}
+
+/// The handle of the model with the event of its snapshots.
+struct Menu {
+    handle: BtHandle,
+    published: Arc<Published>,
+}
+
+impl Menu {
+    fn new(fake: &Arc<Fake>) -> Menu {
+        let published = Arc::new(Published::default());
+        Menu { handle: BtHandle::new(fake.clone(), Box::new(published.wake())), published }
+    }
+}
+
+impl std::ops::Deref for Menu {
+    type Target = BtHandle;
+    fn deref(&self) -> &BtHandle {
+        &self.handle
+    }
+}
+
+fn open(data: BtData) -> (Arc<Fake>, Menu) {
     let fake = Fake::new(data);
-    let handle = BtHandle::new(fake.clone(), Box::new(|| {}));
+    let handle = Menu::new(&fake);
     handle.set_visible(true);
     (fake, handle)
 }
 
-fn wait_for(handle: &BtHandle, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot {
-    for _ in 0..200 {
-        let s = handle.snapshot();
-        if predicate(&s) {
-            return s;
+/// Wait for a snapshot the predicate takes.
+fn wait_for(menu: &Menu, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot {
+    let limit = Instant::now() + LIMIT;
+    loop {
+        // the count is read before the snapshot: one published after this look has raised it, and the wait ends at once
+        let looked = *menu.published.count.lock().unwrap();
+        let snapshot = menu.snapshot();
+        if predicate(&snapshot) {
+            return snapshot;
         }
-        thread::sleep(Duration::from_millis(5));
+        let left = limit.saturating_duration_since(Instant::now());
+        let (count, waited) = menu.published.more.wait_timeout_while(menu.published.count.lock().unwrap(), left, |count| *count == looked).unwrap();
+        drop(count);
+        assert!(!waited.timed_out(), "the snapshot never came: {snapshot:?}");
     }
-    panic!("the snapshot never came: {:?}", handle.snapshot());
 }
 
 fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
@@ -381,14 +459,15 @@ fn the_agents_question_is_answered_in_the_menu() {
 #[test]
 fn no_service_offers_to_start_it_and_a_closed_menu_does_not_read() {
     let fake = Fake::new(BtData::default());
-    let handle = BtHandle::new(fake.clone(), Box::new(|| {}));
+    let handle = Menu::new(&fake);
     for _ in 0..10 {
         fake.send(BtEvent::Changed);
     }
     thread::sleep(Duration::from_millis(40));
-    assert_eq!(fake.reads.load(Ordering::SeqCst), 0, "closed: BlueZ's signals are only remembered");
+    assert_eq!(fake.reads(), 0, "closed: BlueZ's signals are only remembered");
     handle.set_visible(true);
-    wait_for(&handle, |_| fake.reads.load(Ordering::SeqCst) == 1);
+    fake.wait_reads_above(0);
+    assert_eq!(fake.reads(), 1);
     assert!(!handle.snapshot().available);
     *fake.fail.lock().unwrap() = Some((|a| *a == BtAction::StartService, "sudo: a password is required".to_string()));
     handle.command(BtCommand::StartService);
@@ -476,13 +555,15 @@ fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
     let fake = Fake::new(fixture());
     let bus = fake.clone();
     let started = Instant::now();
+    let published = Arc::new(Published::default());
     let handle = BtHandle::connecting(
         move || {
             gate.recv().map_err(|e| e.to_string())?;
             Ok(bus as Arc<dyn BtBus>)
         },
-        Box::new(|| {}),
+        Box::new(published.wake()),
     );
+    let handle = Menu { handle, published };
     assert!(started.elapsed() < Duration::from_secs(5), "the constructor returned while the connection is still blocked");
     assert!(!handle.is_gone());
     handle.set_visible(true);
