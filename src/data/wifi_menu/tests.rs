@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 #[test]
 fn unsaved_invalid_utf8_ssids_keep_distinct_raw_identities() {
@@ -48,29 +48,73 @@ fn a_failed_read_keeps_the_rows_under_its_error_and_a_gone_service_has_none() {
 fn ended_wifi_subscriber_restarts_and_failed_restart_retries_at_next_open() {
     use std::sync::atomic::Ordering;
     let fake = Arc::new(Fake::new(fixture()));
-    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    let published = Arc::new(Published::default());
+    let handle = WifiHandle::new(fake.clone(), Box::new(published.wake()));
     handle.set_menu(MenuState::Open);
-    wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
-    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
-    for _ in 0..200 {
-        if fake.subscriptions.load(Ordering::SeqCst) >= 2 { break; }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 2);
-    fake.change(fixture());
-    wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+    published.wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
+    fake.end_subscription();
+    assert_eq!(fake.wait_subscriptions(2), 2);
+    // a network of its own: the rows of before the signal do not pass for the answer to it
+    let mut heard = fixture();
+    heard.devices[0].aps[2].ssid = b"Heard".to_vec();
+    fake.change(heard);
+    published.wait_for(&handle, |snapshot| snapshot.error.is_none() && snapshot.rows.iter().any(|row| row.ssid == "Heard"));
     fake.fail_next_subscription.store(true, Ordering::SeqCst);
-    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
-    let failed = wait_for(&handle, |snapshot| snapshot.nm_down);
+    fake.end_subscription();
+    let failed = published.wait_for(&handle, |snapshot| snapshot.nm_down);
     assert!(failed.rows.is_empty());
     handle.set_menu(MenuState::Closed);
     handle.set_menu(MenuState::Open);
-    for _ in 0..200 {
-        if fake.subscriptions.load(Ordering::SeqCst) >= 4 { break; }
-        std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(fake.wait_subscriptions(4), 4);
+    published.wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+}
+
+/// The event of the model's snapshots: the model calls its `wake` when a new one is there to be read.
+#[derive(Default)]
+struct Published {
+    count: Mutex<usize>,
+    more: Condvar,
+}
+
+impl Published {
+    fn wake(self: &Arc<Self>) -> impl Fn() + Send + Sync + 'static {
+        let published = Arc::clone(self);
+        move || {
+            *published.count.lock().unwrap() += 1;
+            published.more.notify_all();
+        }
     }
-    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 4);
-    wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+    /// Wait for a snapshot the predicate takes; the bound only turns one that never comes into a failure.
+    fn wait_for(&self, handle: &WifiHandle, predicate: impl Fn(&WifiSnapshot) -> bool) -> WifiSnapshot {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // the count is read before the snapshot: one published after this look has raised it, and the wait ends at once
+            let looked = *self.count.lock().unwrap();
+            let snapshot = handle.snapshot();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            let left = limit.saturating_duration_since(std::time::Instant::now());
+            let (count, waited) = self.more.wait_timeout_while(self.count.lock().unwrap(), left, |count| *count == looked).unwrap();
+            drop(count);
+            assert!(!waited.timed_out(), "the snapshot never came: {snapshot:?}");
+        }
+    }
+}
+
+/// What the worker has asked the fake to subscribe so far, and the subscription it has now.
+#[derive(Default)]
+struct Subscriptions {
+    /// Every `subscribe`, a refused one too.
+    asked: usize,
+    /// The subscription that takes signals. It is stored together with its number, and it is gone the moment a test ends it: the
+    /// next signal waits for the next subscription.
+    live: Option<Live>,
+}
+
+struct Live {
+    event: mpsc::Sender<NmEvent>,
+    end: mpsc::Sender<()>,
 }
 
 /// One GetSecrets answer of the fake: (name, key) pairs, or the bus error.
@@ -79,14 +123,12 @@ type FakeSecrets = Result<Vec<(&'static str, &'static str)>, String>;
 struct Fake {
     reads: std::sync::atomic::AtomicUsize,
     read_error: Mutex<Option<String>>,
-    subscriptions: std::sync::atomic::AtomicUsize,
-    subscriber_end: Mutex<Option<mpsc::Sender<()>>>,
+    subscriptions: Mutex<Subscriptions>,
+    /// the event of every change of `subscriptions`, which `subscribe` makes on the worker's listener thread
+    subscribed: Condvar,
     fail_next_subscription: std::sync::atomic::AtomicBool,
     data: Mutex<NmData>,
     actions: Mutex<Vec<NmAction>>,
-    event: Mutex<Option<mpsc::Sender<NmEvent>>>,
-    /// the event of the worker's subscription: `subscribe` (on the worker's listener thread) stored its sender in `event`
-    subscribed: Condvar,
     gate: (Mutex<bool>, Condvar),
     block_first: bool,
     /// the blocked first action answers with the active connection it started instead of an error
@@ -120,13 +162,11 @@ impl Fake {
         Self {
             reads: std::sync::atomic::AtomicUsize::new(0),
             read_error: Mutex::new(None),
-            subscriptions: std::sync::atomic::AtomicUsize::new(0),
-            subscriber_end: Mutex::new(None),
+            subscriptions: Mutex::new(Subscriptions::default()),
+            subscribed: Condvar::new(),
             fail_next_subscription: std::sync::atomic::AtomicBool::new(false),
             data: Mutex::new(data),
             actions: Mutex::new(Vec::new()),
-            event: Mutex::new(None),
-            subscribed: Condvar::new(),
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
             block_ok: false,
@@ -158,22 +198,41 @@ impl Fake {
     fn scans(&self) -> usize {
         self.actions.lock().unwrap().iter().filter(|a| matches!(a, NmAction::RequestScan { .. })).count()
     }
+    /// Block until the worker's subscriptions are as `enough` says; the bound only turns what never comes into a failure.
+    fn wait_subscribed(&self, enough: impl Fn(&Subscriptions) -> bool) -> MutexGuard<'_, Subscriptions> {
+        let (subscriptions, waited) = self.subscribed.wait_timeout_while(self.subscriptions.lock().unwrap(), Duration::from_secs(10), |s| !enough(s)).unwrap();
+        if waited.timed_out() {
+            let asked = subscriptions.asked;
+            drop(subscriptions);
+            panic!("the worker did not subscribe: {asked} subscriptions so far");
+        }
+        subscriptions
+    }
+    /// Wait until the worker has asked for its subscription number `count`, taken or refused; how many it has asked for then.
+    fn wait_subscriptions(&self, count: usize) -> usize {
+        self.wait_subscribed(|s| s.asked >= count).asked
+    }
+    /// End the worker's subscription, the one it has or is about to make.
+    fn end_subscription(&self) {
+        let live = self.wait_subscribed(|s| s.live.is_some()).live.take().unwrap();
+        live.end.send(()).unwrap();
+    }
+    /// The sender of the worker's subscription, the one it has or is about to make.
+    fn event(&self) -> mpsc::Sender<NmEvent> {
+        self.wait_subscribed(|s| s.live.is_some()).live.as_ref().unwrap().event.clone()
+    }
     /// `networkmodel.cpp:228-345`: emit a fake NM change signal. A signal reaches only a subscription, and the worker subscribes
     /// on a listener thread of its own that runs beside its first read and scan request (under load it can start after both): the
     /// signal waits for the subscription, the worker's own event; the bound only turns a missing subscription into a failure.
     fn change(&self, data: NmData) {
         *self.data.lock().unwrap() = data;
-        let event = self.event.lock().unwrap();
-        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
-        event.as_ref().expect("the worker never subscribed").send(NmEvent::Changed).unwrap();
+        self.event().send(NmEvent::Changed).unwrap();
     }
     fn state(&self, data: NmData, new: u32, old: u32, reason: u32) {
         *self.data.lock().unwrap() = data;
-        let event = self.event.lock().unwrap();
-        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        let event = self.event();
         let asked = self.activating_asked.load(std::sync::atomic::Ordering::SeqCst);
-        event.as_ref().unwrap().send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
-        drop(event);
+        event.send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
         // at prepare the worker asks which profile is activating. NetworkManager holds that answer for the whole activation; the
         // fake's lasts until the test's next step, which therefore waits for the question (a row reads "connecting" before it)
         if new == 40 {
@@ -186,9 +245,7 @@ impl Fake {
     }
     /// wpa_supplicant says something about the interface `wlan0`.
     fn wpa(&self, fact: WpaFact) {
-        let event = self.event.lock().unwrap();
-        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
-        event.as_ref().unwrap().send(NmEvent::Wpa { ifname: "wlan0".into(), fact }).unwrap();
+        self.event().send(NmEvent::Wpa { ifname: "wlan0".into(), fact }).unwrap();
     }
     /// NM emits FAILED with the cause, then DISCONNECTED with reason NONE before a full read completes.
     fn fail(&self, data: NmData, reason: u32) {
@@ -201,9 +258,7 @@ impl Fake {
         data.devices[0].available_connections.retain(|p| p != "/C/trial");
         data.actives.retain(|a| a.connection_path != "/C/trial");
         *self.data.lock().unwrap() = data;
-        let event = self.event.lock().unwrap();
-        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
-        let tx = event.as_ref().unwrap();
+        let tx = self.event();
         tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 120, old, reason }).unwrap();
         tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 30, old: 120, reason: 0 }).unwrap();
     }
@@ -279,16 +334,15 @@ impl NmBus for Fake {
     }
     /// `networkmodel.cpp:228-345`: register fake event delivery.
     fn subscribe(&self, tx: mpsc::Sender<NmEvent>) -> Result<(), String> {
-        self.subscriptions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.fail_next_subscription.swap(false, std::sync::atomic::Ordering::SeqCst) { return Err("subscriber failed".into()); }
-        let (end, rx) = mpsc::channel();
-        *self.subscriber_end.lock().unwrap() = Some(end);
-        *self.event.lock().unwrap() = Some(tx);
+        let refused = self.fail_next_subscription.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let (end, ended) = mpsc::channel();
+        let mut subscriptions = self.subscriptions.lock().unwrap();
+        subscriptions.asked += 1;
+        if !refused { subscriptions.live = Some(Live { event: tx, end }); }
+        drop(subscriptions);
         self.subscribed.notify_all();
-        let ended = rx.recv();
-        // the next signal of a test waits for the next subscription, not for this one
-        *self.event.lock().unwrap() = None;
-        ended.map_err(|error| error.to_string())?;
+        if refused { return Err("subscriber failed".into()); }
+        ended.recv().map_err(|error| error.to_string())?;
         Err("subscriber ended".into())
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
@@ -1532,7 +1586,7 @@ fn what_is_not_a_refused_password_is_left_to_the_deadline() {
     fake.wpa(WpaFact::State("authenticating".into()));
     fake.wpa(WpaFact::AuthStatus(1));
     // another interface's refusal is not this device's
-    let event = fake.event.lock().unwrap().clone().unwrap();
+    let event = fake.event();
     event.send(NmEvent::Wpa { ifname: "wlan9".into(), fact: WpaFact::PskMismatch }).unwrap();
     assert_quiet(&fake, 1);
     let actions = wait_actions(&fake, 2);
