@@ -346,8 +346,11 @@ pub struct Model {
     /// created, `initial_state` not seen yet
     pending: BTreeMap<String, Window>,
     stacking: Vec<String>,
-    /// the effective (leader) window that is active
+    /// the effective (leader) window that is active: worked out from the windows' own `ACTIVE` bits and parent links, written by
+    /// [`Model::refresh_active`] alone
     active: Option<String>,
+    /// the window of the model that gained the `ACTIVE` bit last; it may have lost the bit or be gone since
+    gained: Option<String>,
     show_desktop: bool,
     pub desktops: Desktops,
     startups: Vec<Startup>,
@@ -589,6 +592,7 @@ impl Model {
                 // the timeout is the session's setting, not a fact of the connection that went away
                 *self = Model { startup_timeout_ms: self.startup_timeout_ms, ..Model::default() };
                 out.push(Change::Reset);
+                self.refresh_active(&mut out);
             }
         }
         out
@@ -708,6 +712,26 @@ impl Model {
         cur
     }
 
+    /// Work out the active row: the leader of the window that has the `ACTIVE` bit. While two windows have it (the new one got its
+    /// mark before the old one lost it) the one that gained it last counts. Called at the end of every path that changes a bit, a
+    /// parent link or the set of windows; names the row whose `IsActive` is to be read again when the answer changed.
+    ///
+    /// Here the panel leaves the original: `waylandtasksmodel.cpp` (:604-640) corrects its `activeWindow` only when a bit changes, by
+    /// the leader the window has at that moment. A leader that closed under its active dialog left no row active there, a parent
+    /// link that changed in between left the old row active, and a mark that passed between a dialog and its window was lost.
+    fn refresh_active(&mut self, out: &mut Vec<Change>) {
+        let marked = |w: &&Window| w.flag(state::ACTIVE);
+        let last = self.gained.as_deref().and_then(|u| self.window(u)).filter(marked);
+        let now = last.or_else(|| self.windows.iter().find(marked)).map(|w| self.leader_of(&w.uuid));
+        if now == self.active {
+            return;
+        }
+        let before = std::mem::replace(&mut self.active, now.clone());
+        if let Some(row) = now.or_else(|| before.filter(|b| self.window(b).is_some())) {
+            out.push(Change::WindowChanged(row, vec![Role::IsActive]));
+        }
+    }
+
     fn add_window(&mut self, w: Window, now_ms: u64, out: &mut Vec<Change>) {
         let uuid = w.uuid.clone();
         let active = w.flag(state::ACTIVE);
@@ -719,7 +743,7 @@ impl Model {
             if let Some(e) = self.slot(&eff) {
                 e.last_activated = Some(now_ms);
             }
-            self.active = Some(eff);
+            self.gained = Some(uuid.clone());
         }
         out.push(Change::WindowAdded(uuid));
         if let (Some(l), true) = (leader, demanding)
@@ -727,6 +751,7 @@ impl Model {
         {
             out.push(Change::WindowChanged(l, vec![Role::IsDemandingAttention]));
         }
+        self.refresh_active(out);
     }
 
     fn remove_window(&mut self, index: usize, out: &mut Vec<Change>) {
@@ -744,9 +769,6 @@ impl Model {
                 c.parent = None;
             }
         }
-        if self.active.as_deref() == Some(uuid.as_str()) {
-            self.active = None;
-        }
         out.push(Change::WindowRemoved(uuid.clone()));
         // a transient that demanded attention no longer does so for its leader (:540-560)
         if let Some(leader) = gone.parent.as_ref()
@@ -758,6 +780,7 @@ impl Model {
         for o in orphans {
             out.push(Change::WindowChanged(o, vec![Role::SkipTaskbar]));
         }
+        self.refresh_active(out);
     }
 
     fn set_parent(&mut self, uuid: &str, new: Option<String>, in_model: bool, out: &mut Vec<Change>) {
@@ -781,6 +804,7 @@ impl Model {
             }
         }
         out.push(Change::WindowChanged(uuid.to_string(), vec![Role::SkipTaskbar]));
+        self.refresh_active(out);
     }
 
     fn set_state(&mut self, uuid: &str, flags: u32, now_ms: u64, in_model: bool, out: &mut Vec<Change>) {
@@ -826,21 +850,16 @@ impl Model {
         if !roles.is_empty() {
             out.push(Change::WindowChanged(uuid.to_string(), roles));
         }
-        // the active window (:604-640): the effective window is the leader at the end of the chain
+        // the active window (:604-640): the time stamp goes to the leader at the end of the chain
         if diff & state::ACTIVE != 0 {
-            let eff = self.leader_of(uuid);
             if flags & state::ACTIVE != 0 {
+                let eff = self.leader_of(uuid);
                 if let Some(e) = self.slot(&eff) {
                     e.last_activated = Some(now_ms);
                 }
-                if self.active.as_deref() != Some(eff.as_str()) {
-                    self.active = Some(eff.clone());
-                    out.push(Change::WindowChanged(eff, vec![Role::IsActive]));
-                }
-            } else if self.active.as_deref() == Some(eff.as_str()) {
-                self.active = None;
-                out.push(Change::WindowChanged(eff, vec![Role::IsActive]));
+                self.gained = Some(uuid.to_string());
             }
+            self.refresh_active(out);
         }
     }
 
@@ -1244,6 +1263,115 @@ mod tests {
         assert!(m.is_active("{b}"), "the old window's deactivation must not clear the new active one");
         ev(&mut m, "{b}", WindowEvent::State(0));
         assert_eq!(m.active_window(), None);
+    }
+
+    /// The change that names `uuid` as the row whose `IsActive` is to be read again.
+    fn active_changed(uuid: &str) -> Change {
+        Change::WindowChanged(uuid.into(), vec![Role::IsActive])
+    }
+
+    /// `{lead}` and its dialog `{dlg}`, neither of them active.
+    fn lead_and_dialog() -> Model {
+        let mut m = Model::new();
+        win(&mut m, "{lead}", "kate", 0);
+        win(&mut m, "{dlg}", "kate", 0);
+        ev(&mut m, "{dlg}", WindowEvent::Parent(Some("{lead}".into())));
+        m
+    }
+
+    #[test]
+    fn an_active_dialog_that_outlives_its_window_is_the_active_row() {
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        let c = ev(&mut m, "{lead}", WindowEvent::Unmapped);
+        assert_eq!(m.active_window(), Some("{dlg}"), "the dialog still has its mark and KWin says nothing more");
+        assert_eq!(c, vec![Change::WindowRemoved("{lead}".into()), Change::WindowChanged("{dlg}".into(), vec![Role::SkipTaskbar]), active_changed("{dlg}")]);
+        assert_eq!(ev(&mut m, "{dlg}", WindowEvent::State(0)), vec![active_changed("{dlg}")]);
+        assert_eq!(m.active_window(), None);
+    }
+
+    #[test]
+    fn an_active_window_that_loses_its_leader_is_the_active_row_itself() {
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        let c = ev(&mut m, "{dlg}", WindowEvent::Parent(None));
+        assert_eq!(m.active_window(), Some("{dlg}"));
+        assert_eq!(c, vec![Change::WindowChanged("{dlg}".into(), vec![Role::SkipTaskbar]), active_changed("{dlg}")]);
+        ev(&mut m, "{dlg}", WindowEvent::State(0));
+        assert_eq!(m.active_window(), None, "the old leader does not stay active");
+    }
+
+    #[test]
+    fn an_active_window_that_gets_a_leader_hands_the_active_row_to_it() {
+        let mut m = Model::new();
+        win(&mut m, "{lead}", "kate", 0);
+        win(&mut m, "{w}", "kate", 0);
+        ev(&mut m, "{w}", WindowEvent::State(state::ACTIVE));
+        let c = ev(&mut m, "{w}", WindowEvent::Parent(Some("{lead}".into())));
+        assert_eq!(m.active_window(), Some("{lead}"));
+        assert_eq!(c, vec![Change::WindowChanged("{w}".into(), vec![Role::SkipTaskbar]), active_changed("{lead}")]);
+        ev(&mut m, "{w}", WindowEvent::State(0));
+        assert_eq!(m.active_window(), None);
+    }
+
+    #[test]
+    fn the_active_mark_goes_from_a_dialog_to_its_window_in_either_order() {
+        // the gain first: two marks for a moment, one row all along
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        assert!(ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE)).is_empty());
+        assert!(ev(&mut m, "{dlg}", WindowEvent::State(0)).is_empty());
+        assert!(m.is_active("{lead}"));
+        // the loss first
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        assert_eq!(ev(&mut m, "{dlg}", WindowEvent::State(0)), vec![active_changed("{lead}")]);
+        assert_eq!(m.active_window(), None);
+        assert_eq!(ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE)), vec![active_changed("{lead}")]);
+        assert!(m.is_active("{lead}"));
+    }
+
+    #[test]
+    fn the_active_mark_goes_from_a_window_to_its_dialog_in_either_order() {
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE));
+        assert!(ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE)).is_empty());
+        assert!(ev(&mut m, "{lead}", WindowEvent::State(0)).is_empty());
+        assert!(m.is_active("{lead}"));
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE));
+        ev(&mut m, "{lead}", WindowEvent::State(0));
+        assert_eq!(m.active_window(), None);
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        assert!(m.is_active("{lead}"));
+    }
+
+    #[test]
+    fn the_active_mark_goes_between_two_windows_in_either_order() {
+        for gain_first in [true, false] {
+            let mut m = Model::new();
+            win(&mut m, "{a}", "foot", state::ACTIVE);
+            win(&mut m, "{b}", "kate", 0);
+            let (gain, loss) = (("{b}", state::ACTIVE), ("{a}", 0));
+            for (uuid, flags) in if gain_first { [gain, loss] } else { [loss, gain] } {
+                ev(&mut m, uuid, WindowEvent::State(flags));
+            }
+            assert_eq!(m.active_window(), Some("{b}"), "gain first: {gain_first}");
+            // the window marked last closes while the other one still has its mark: that one is the active row
+            ev(&mut m, "{a}", WindowEvent::State(state::ACTIVE));
+            ev(&mut m, "{a}", WindowEvent::Unmapped);
+            assert_eq!(m.active_window(), Some("{b}"), "gain first: {gain_first}");
+        }
+    }
+
+    #[test]
+    fn an_active_dialog_that_closes_leaves_its_window_inactive_until_kwin_marks_it() {
+        let mut m = lead_and_dialog();
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        assert_eq!(ev(&mut m, "{dlg}", WindowEvent::Unmapped), vec![Change::WindowRemoved("{dlg}".into()), active_changed("{lead}")]);
+        assert_eq!(m.active_window(), None);
+        ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE));
+        assert!(m.is_active("{lead}"));
     }
 
     #[test]
