@@ -278,11 +278,19 @@ impl MenuView {
         }
         // leave submenus that are gone
         while !self.stack.is_empty() && Self::node(&self.root, &self.stack).id != *self.stack.last().unwrap_or(&0) {
-            self.stack.pop();
+            self.leave();
         }
         self.rebuild_rows();
         // the rows are others: the light stays only on one that can be lit
         self.set_hover(self.hover);
+    }
+
+    /// Out of the submenu, by its Back row or because it is gone: the list above starts from its top, and the scroll and the lit row of the
+    /// submenu end with it. The caller rebuilds the rows.
+    fn leave(&mut self) {
+        self.stack.pop();
+        self.scroll = 0.0;
+        self.hover = None;
     }
 
     fn rebuild_rows(&mut self) {
@@ -418,9 +426,7 @@ impl MenuView {
         let rows = self.rows();
         match rows.get(i) {
             Some(Row::Back(_)) => {
-                self.stack.pop();
-                self.scroll = 0.0;
-                self.hover = None;
+                self.leave();
                 self.rebuild_rows();
                 Pick::Back
             }
@@ -937,6 +943,32 @@ mod tests {
         assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), sep(4), leaf(3, "c")]), None, "a separator now");
         assert_eq!(lit_after(vec![leaf(1, "a")]), None, "no such row now");
         assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), leaf(3, "renamed")]), Some(2), "still an entry");
+    }
+
+    #[test]
+    fn a_submenu_that_vanished_is_left_as_by_its_back_row() {
+        let rows = |from: i32| (from..from + 30).map(|id| leaf(id, "row")).collect::<Vec<MenuItem>>();
+        let sub = |children: Vec<MenuItem>| MenuItem { id: 100, label: "More".into(), enabled: true, visible: true, submenu: true, children, ..MenuItem::default() };
+        let root = |first: Option<MenuItem>| MenuItem { id: 0, enabled: true, visible: true, children: first.into_iter().chain(rows(1)).collect(), ..MenuItem::default() };
+        let scrolled_in_the_submenu = || {
+            let mut v = MenuView::new(root(Some(sub(rows(200)))));
+            v.set_limit(384);
+            assert_eq!(v.pick(0), Pick::Enter(100));
+            assert!(v.scroll_by(-5.0) && v.set_hover(Some(7)));
+            v
+        };
+        let mut back = scrolled_in_the_submenu();
+        assert_eq!(back.pick(0), Pick::Back);
+        let mut gone = scrolled_in_the_submenu();
+        gone.apply(0, root(None));
+        assert_eq!((gone.depth(), gone.scroll(), gone.hover()), (back.depth(), back.scroll(), back.hover()));
+        assert_eq!((gone.depth(), gone.scroll(), gone.hover()), (0, 0.0, None));
+
+        // the submenu is still there: the list stays where the person scrolled it
+        let mut kept = scrolled_in_the_submenu();
+        let at = kept.scroll();
+        kept.apply(0, root(Some(sub(rows(200)))));
+        assert_eq!((kept.depth(), kept.scroll(), kept.hover()), (1, at, Some(7)));
     }
 
     #[test]
