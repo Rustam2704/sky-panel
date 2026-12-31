@@ -1960,6 +1960,42 @@ fn a_disconnect_between_the_connect_answer_and_the_next_read_is_sent() {
     assert!(matches!(&sent[1..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
 }
 
+/// "Disconnect" of Beta after its connect call was answered and NetworkManager read once more: the read says `data`, or fails with
+/// `error`. The device is never seen on Beta's activation. The answer of the disconnect and the calls that followed the connect.
+fn disconnect_after_a_read(data: NmData, error: Option<&str>) -> (Result<String, String>, Vec<NmAction>) {
+    use worker::{Message, Worker};
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let (tx, messages) = mpsc::channel();
+    let mut worker = Worker::new(fake.clone(), tx, Arc::default(), Box::new(|| {}), Duration::from_secs(60));
+    worker.handle(Message::Menu(MenuState::Open));
+    worker.read();
+    let key = build_rows(&sae_beta(), "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
+    worker.handle(Message::Command(WifiCommand::Activate { key: key.clone() }));
+    worker.handle(next_done(&messages));
+    *fake.data.lock().unwrap() = data;
+    *fake.read_error.lock().unwrap() = error.map(String::from);
+    worker.read();
+    worker.handle(Message::Command(WifiCommand::Deactivate { key }));
+    let Message::Done { result, .. } = next_done(&messages) else { unreachable!() };
+    (result, fake.actions().split_off(1))
+}
+
+/// Another program connected another network before the device was seen on the menu's own: once NetworkManager was read after the
+/// connect call's answer, the row says what the device is on, and a "Disconnect" of the network that never started (a press from an
+/// older frame of the menu) does not drop the other one. A read that failed says nothing: the attempt still answers.
+#[test]
+fn a_disconnect_of_a_network_that_never_started_does_not_drop_the_one_in_use() {
+    let mut other = sae_beta();
+    other.actives.push(NmActive { path: "/A/alpha".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    let other = connected(other);
+    let (result, sent) = disconnect_after_a_read(other.clone(), None);
+    assert_eq!(result, Err("Network is not active".into()), "the answer of the disconnect; the calls sent: {sent:?}");
+    assert!(sent.is_empty(), "{sent:?}");
+    let (result, sent) = disconnect_after_a_read(other, Some("read failed"));
+    assert_eq!(result, Ok("/A/new".into()), "the answer of the disconnect; the calls sent: {sent:?}");
+    assert!(matches!(&sent[..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
+}
+
 /// The same for the radio turned off while a network is connecting.
 #[test]
 fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {

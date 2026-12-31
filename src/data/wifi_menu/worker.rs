@@ -81,6 +81,9 @@ struct Attempt {
     kind: AttemptKind,
     deadline: Option<Instant>,
     started: bool,
+    /// [`Worker::reads`] when its call was answered (`None` before that): what the first read after it shows is newer than the
+    /// attempt's own word, see [`Worker::connecting`].
+    answered: Option<u64>,
     /// The attempt was given up on (deadline, or the network refused the key); its late answers only clean up.
     timed_out: bool,
     /// `DeactivateConnection` was sent for it: a late answer of the start must not send it again.
@@ -234,6 +237,9 @@ pub(super) struct Worker {
     wake: Box<dyn Fn() + Send>,
     raw: NmData,
     read_at: Instant,
+    /// How many reads of NetworkManager have succeeded: the count at a call's answer tells whether one was made after it
+    /// ([`Self::unseen`]).
+    reads: u64,
     filter: String,
     /// What the menu said last.
     menu: MenuState,
@@ -296,6 +302,7 @@ impl Worker {
             wake,
             raw: NmData::default(),
             read_at: Instant::now(),
+            reads: 0,
             filter: String::new(),
             menu: MenuState::Closed,
             changed: false,
@@ -445,6 +452,9 @@ impl Worker {
                 if self.generations.get(&device).copied() == Some(generation) {
                     self.pending.remove(&key);
                     self.pending_by_device.remove(&device);
+                    if let Some(attempt) = self.attempts.get_mut(&device) {
+                        attempt.answered = Some(self.reads);
+                    }
                     match result {
                         Ok(active) if !active.is_empty() => match self.attempts.get_mut(&device) {
                             Some(attempt) if attempt.timed_out => {
@@ -650,21 +660,32 @@ impl Worker {
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     self.pending.insert(key.clone());
                 }
-                // the worker's own record that this very network is being connected: the click's mark goes with the answer of the
-                // connect call, and the last read may be older than the activation
-                let connecting = self.attempts.get(&device).is_some_and(|a| a.key == key && !a.timed_out);
-                let action = command_action(&command, &row, &self.raw, connecting);
+                let action = command_action(&command, &row, &self.raw, self.connecting(&device, &key));
                 // whatever the device was doing for the previous command is no longer wanted: a disconnect starts no attempt of its own
                 self.attempts.remove(&device);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     // only what the device does from now on says how far this attempt got, not the network it is still on
                     self.device_states.remove(&device);
                     let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
-                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false, early: None });
+                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, answered: None, timed_out: false, deactivated: false, early: None });
                 }
                 self.submit(Job::Attempt { device, key, generation, action });
             }
         }
+    }
+
+    /// No read can have seen yet what a call of the worker's own did: it is not answered, or NetworkManager was not read since its
+    /// answer (`answered`: [`Self::reads`] at that moment). Only that long the worker's record of the call says more than the read.
+    fn unseen(&self, answered: Option<u64>) -> bool {
+        answered.is_none_or(|reads| reads == self.reads)
+    }
+
+    /// The worker's own record that this very network is being connected. The click's mark goes with the answer of the connect
+    /// call, and the last read may be older than the activation: until the next one the attempt answers. After it only an attempt
+    /// whose activation was seen on the device does (it ends with that activation); one that never started may have been replaced
+    /// by another network, and what the device is on is the read's to say.
+    fn connecting(&self, device: &str, key: &WifiRowKey) -> bool {
+        self.attempts.get(device).is_some_and(|a| a.key == *key && !a.timed_out && (a.started || self.unseen(a.answered)))
     }
 
     /// The user turned the radio off: no attempt is wanted any more, its end is not a failure and its late answer is not news.
@@ -1075,6 +1096,7 @@ impl Worker {
         self.nm_down = false;
         self.global_error = None;
         self.read_at = Instant::now();
+        self.reads += 1;
         // a scan is over when the device's last scan is newer than the request
         let (raw, read_at) = (&self.raw, self.read_at);
         self.scan_refused.retain(|path, _| raw.devices.iter().any(|d| &d.path == path));
@@ -1197,7 +1219,7 @@ pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKe
 }
 
 /// `handler.cpp:207,293-371,479`: the exact objects of a row's action — the profile, the device and the access point, or the
-/// device; never a search by name. `connecting`: the worker has an attempt under way for this row, whatever the row says.
+/// device; never a search by name. `connecting`: the worker's own word for this row, whatever the row says ([`Worker::connecting`]).
 fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData, connecting: bool) -> Result<NmAction, String> {
     match command {
         WifiCommand::Activate { .. } => row
