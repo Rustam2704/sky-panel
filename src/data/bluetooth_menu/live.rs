@@ -292,8 +292,18 @@ mod bus_tests {
         }
     }
 
+    /// A guard against a hang, never the thing waited for: a loaded machine may be this slow (the panel's own connection allows a call
+    /// as long).
+    const LONG: Duration = Duration::from_secs(120);
+
+    /// The backend's next event. A failure is told at the line that waited, and says whether the event was late or the backend ended.
+    #[track_caller]
     fn next(rx: &mpsc::Receiver<BtEvent>) -> BtEvent {
-        rx.recv_timeout(Duration::from_secs(5)).expect("the backend told nothing")
+        match rx.recv_timeout(LONG) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("no event of the backend came in {LONG:?}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the backend ended, no further event can come"),
+        }
     }
 
     /// FIX2 (setup-83): the panel took BlueZ's default-agent role from bluedevil, so a pairing started from a phone went to a
@@ -303,16 +313,14 @@ mod bus_tests {
     fn the_agent_is_registered_without_the_default_role_and_still_answers_the_panels_own_pairing() {
         let daemon = TestBus::start();
         let address: zbus::Address = daemon.address().parse().unwrap();
-        let bluez = crate::dbus::connect(&address).unwrap();
+        let bluez = crate::dbus::connect_with_timeout(&address, LONG).unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         bluez.object_server().at("/org/bluez", FakeManager { calls: Arc::clone(&calls) }).unwrap();
         bluez.request_name(BLUEZ).unwrap();
-        let panel = SystemBluez::on(crate::dbus::connect(&address).unwrap());
+        let panel = SystemBluez::on(crate::dbus::connect_with_timeout(&address, LONG).unwrap());
         let panel_name = panel.connection.unique_name().unwrap().to_string();
         let (events, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = panel.subscribe(events);
-        });
+        std::thread::spawn(move || panel.subscribe(events).expect("subscribe"));
         let registered = loop {
             if let BtEvent::Agent(registered) = next(&rx) {
                 break registered;
