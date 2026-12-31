@@ -9,13 +9,13 @@
 //! commits the first buffer. The picture is a shm buffer of `ceil(logical * scale)` px shown through `wp_viewport` at the logical size
 //! (the panel's own method, `layer.rs`), at the scale of the panel the popup belongs to.
 //!
-//! Every event goes to [`crate::wayland::app::App`] through [`PopupData`] / [`WmBaseData`] / [`TokenData`]; the tray controller
-//! (`ctl.rs`) decides what it means.
+//! Every event goes to [`crate::wayland::app::App`] through [`PopupData`] / [`PopupFrame`] / [`WmBaseData`] / [`TokenData`]; the tray
+//! controller (`ctl.rs`) decides what it means.
 
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::slot::SlotPool;
-use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
+use wayland_client::protocol::{wl_callback, wl_seat::WlSeat, wl_surface::WlSurface};
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{self, XdgActivationTokenV1};
@@ -90,6 +90,21 @@ impl Dispatch2<XdgPopup, App> for PopupData {
     }
 }
 
+/// User data of a popup's `wl_surface.frame` callback: which popup asked and for which wait (a callback of a wait that was forgotten
+/// is ignored).
+pub struct PopupFrame {
+    id: u32,
+    wait: u32,
+}
+
+impl Dispatch2<wl_callback::WlCallback, App> for PopupFrame {
+    fn event(&self, app: &mut App, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let wl_callback::Event::Done { .. } = event {
+            app.tray_popup_frame(self.id, self.wait);
+        }
+    }
+}
+
 /// User data of an activation token request: which request the token answers.
 pub struct TokenData {
     pub request: u32,
@@ -101,6 +116,68 @@ impl Dispatch2<XdgActivationTokenV1, App> for TokenData {
             token.destroy();
             app.tray_token_done(self.request, value);
         }
+    }
+}
+
+/// The picture a popup owes the screen: the last one could not be sent (every buffer still held, the pool failed). The compositor's
+/// frame callback pays it: the popup is painted again from the state as it is then. Every picture that goes out asks for a callback
+/// unless one is outstanding, so after a burst of changes one is on its way (`Pacer` of `wayland/layer.rs` is the bar's; there a commit
+/// also waits for the callback, here every change is painted at once).
+#[derive(Default)]
+struct Debt {
+    /// generation of the outstanding `wl_surface.frame` request; `None` = no callback is expected
+    wait: Option<u32>,
+    generation: u32,
+    owed: bool,
+    /// A picture was sent: the surface is on the screen. Before that the compositor has no frame of it to tell about, so no callback is
+    /// asked for and the next change or configure pays.
+    shown: bool,
+}
+
+/// What a picture that could not be sent leaves behind.
+#[derive(Debug, PartialEq, Eq)]
+struct Missed {
+    /// nothing was owed before: the failure is told once, not on every retry
+    first: bool,
+    /// the generation of the frame request to make now (`None` = one is outstanding, or the surface shows nothing yet)
+    ask: Option<u32>,
+}
+
+impl Debt {
+    fn ask(&mut self) -> Option<u32> {
+        if self.wait.is_some() {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.wait = Some(self.generation);
+        self.wait
+    }
+
+    /// A picture is going out: the generation of the frame request to make with it (`None` = one is outstanding already).
+    fn sent(&mut self) -> Option<u32> {
+        self.owed = false;
+        self.shown = true;
+        self.ask()
+    }
+
+    fn missed(&mut self) -> Missed {
+        let first = !std::mem::replace(&mut self.owed, true);
+        Missed { first, ask: if self.shown { self.ask() } else { None } }
+    }
+
+    /// A frame callback: true = it is the outstanding one and a picture is owed, so the popup is painted again.
+    fn done(&mut self, wait: u32) -> bool {
+        if self.wait != Some(wait) {
+            return false; // a callback of a wait that was forgotten
+        }
+        self.wait = None;
+        self.owed
+    }
+
+    /// The picture that was owed is of no use any more (a new size): the next one is due anyway, with its own callback.
+    fn forget(&mut self) {
+        self.wait = None;
+        self.owed = false;
     }
 }
 
@@ -117,6 +194,7 @@ pub struct PopupSurface {
     canvas: Option<Canvas>,
     /// the compositor has sent the first `xdg_surface.configure`: buffers may be attached
     configured: bool,
+    debt: Debt,
 }
 
 fn positioner(g: &PopupGlobals<'_>, qh: &QueueHandle<App>, size: (u32, u32), place: &Place) -> XdgPositioner {
@@ -162,7 +240,7 @@ impl PopupSurface {
         xdg.set_window_geometry(0, 0, size.0 as i32, size.1 as i32);
         viewport.set_destination(size.0 as i32, size.1 as i32);
         surface.commit();
-        PopupSurface { id, surface, viewport, xdg, popup, size, scale120, canvas: None, configured: false }
+        PopupSurface { id, surface, viewport, xdg, popup, size, scale120, canvas: None, configured: false, debt: Debt::default() }
     }
 
     pub fn surface(&self) -> &WlSurface {
@@ -196,7 +274,8 @@ impl PopupSurface {
         (px(self.size.0), px(self.size.1))
     }
 
-    /// A new logical size (the grid got a row): `xdg_popup.reposition` with the same anchor, then the next picture has the new size.
+    /// A new logical size (the grid got a row): `xdg_popup.reposition` with the same anchor, then the next picture has the new size (the
+    /// compositor answers with a configure, which paints it); a picture of the old size is not owed any more.
     /// Returns false when the compositor is too old for `reposition` (the caller then closes the popup).
     pub fn resize(&mut self, g: &PopupGlobals<'_>, qh: &QueueHandle<App>, size: (u32, u32), place: &Place, token: u32) -> bool {
         use wayland_client::Proxy;
@@ -210,31 +289,58 @@ impl PopupSurface {
         self.xdg.set_window_geometry(0, 0, size.0 as i32, size.1 as i32);
         self.viewport.set_destination(size.0 as i32, size.1 as i32);
         self.canvas = None;
+        self.debt.forget();
         true
     }
 
-    /// Draw the picture (`paint` gets the pixmap of the whole buffer and the dpr) and commit it. Nothing before the first configure.
-    pub fn present(&mut self, pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), String> {
+    /// Draw the picture (`paint` gets the pixmap of the whole buffer and the dpr) and commit it. Nothing before the first configure. A
+    /// picture that could not be sent is owed from then on ([`Self::frame_done`]); the error is returned on the way into that state only,
+    /// not for every picture missed until one goes out.
+    pub fn present(&mut self, qh: &QueueHandle<App>, pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), String> {
         if !self.configured {
             return Ok(());
         }
         let size = self.buffer_size();
+        match self.attach_picture(size, pool, paint) {
+            Ok(()) => {
+                self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+                if let Some(wait) = self.debt.sent() {
+                    self.surface.frame(qh, PopupFrame { id: self.id, wait });
+                }
+                self.surface.commit();
+                Ok(())
+            }
+            Err(e) => {
+                let missed = self.debt.missed();
+                if let Some(wait) = missed.ask {
+                    // an empty commit carries the request
+                    self.surface.frame(qh, PopupFrame { id: self.id, wait });
+                    self.surface.commit();
+                }
+                if missed.first { Err(e) } else { Ok(()) }
+            }
+        }
+    }
+
+    /// Paint, write the picture into a free buffer and attach it.
+    fn attach_picture(&mut self, size: (u32, u32), pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), String> {
         if self.canvas.as_ref().map(Canvas::size) != Some(size) {
             self.canvas = Canvas::new(size);
         }
         let dpr = self.dpr();
         let Some(canvas) = self.canvas.as_mut() else { return Err(format!("cannot make a {}x{} picture", size.0, size.1)) };
         paint(&mut canvas.pixmap, dpr);
-        let damage = Damage::of(IRect::full(size));
-        let index = match canvas.take(pool, &damage) {
+        let index = match canvas.take(pool, &Damage::of(IRect::full(size))) {
             Ok(i) => i,
             Err(BufferError::Busy) => return Err("every buffer is still held".into()),
             Err(BufferError::Create(e)) => return Err(e),
         };
-        canvas.buffer(index).attach_to(&self.surface).map_err(|e| e.to_string())?;
-        self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
-        self.surface.commit();
-        Ok(())
+        canvas.buffer(index).attach_to(&self.surface).map_err(|e| e.to_string())
+    }
+
+    /// The compositor has shown a frame (the callback asked for as `wait`): true = a picture is owed, the caller paints the popup again.
+    pub fn frame_done(&mut self, wait: u32) -> bool {
+        self.debt.done(wait)
     }
 
     /// Destroy the objects, children first.
@@ -249,4 +355,134 @@ impl PopupSurface {
 /// The default constraint adjustment of the tray popups: slide along x, flip and slide along y (the popup stays on the screen).
 pub fn default_adjust() -> ConstraintAdjustment {
     ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY | ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay_client_toolkit::shm::Shm;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::protocol::{wl_compositor::WlCompositor, wl_shm::WlShm};
+    use wayland_client::{EventQueue, Proxy};
+
+    /// User data of the test's objects: nothing answers them.
+    struct Unheard;
+
+    impl<I: Proxy> Dispatch2<I, App> for Unheard {
+        fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
+    }
+
+    /// A configured popup on a connection whose other end takes every request and never answers: no buffer is ever released, as within
+    /// one batch of input events, where the releases are read only when the batch is done.
+    struct Silent {
+        peer: UnixStream,
+        conn: Connection,
+        queue: EventQueue<App>,
+        pool: SlotPool,
+        popup: PopupSurface,
+    }
+
+    impl Silent {
+        fn new() -> Silent {
+            let (ours, peer) = UnixStream::pair().expect("a socket pair");
+            peer.set_nonblocking(true).expect("a non-blocking peer");
+            let conn = Connection::from_socket(ours).expect("a connection");
+            let queue = conn.new_event_queue::<App>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, Unheard);
+            let compositor: WlCompositor = registry.bind(1, 4, &qh, Unheard);
+            let shm: WlShm = registry.bind(2, 1, &qh, Unheard);
+            let viewporter: WpViewporter = registry.bind(3, 1, &qh, Unheard);
+            let wm_base: XdgWmBase = registry.bind(4, 3, &qh, Unheard);
+            let pool = SlotPool::new(1024, &Shm::from(shm)).expect("a pool");
+            let surface = compositor.create_surface(&qh, Unheard);
+            let viewport = viewporter.get_viewport(&surface, &qh, Unheard);
+            let xdg = wm_base.get_xdg_surface(&surface, &qh, Unheard);
+            let popup = xdg.get_popup(None, &wm_base.create_positioner(&qh, Unheard), &qh, Unheard);
+            let popup = PopupSurface { id: 1, surface, viewport, xdg, popup, size: (8, 8), scale120: 120, canvas: None, configured: true, debt: Debt::default() };
+            Silent { peer, conn, queue, pool, popup }
+        }
+
+        fn present(&mut self) -> Result<(), String> {
+            self.popup.present(&self.queue.handle(), &mut self.pool, |_, _| {})
+        }
+
+        /// The `wl_surface.frame` requests of the popup's surface sent since the last look, read from the wire.
+        fn frame_requests(&mut self) -> usize {
+            const FRAME: u32 = 3; // the request's number in the protocol
+            self.conn.flush().expect("the requests go out");
+            let (mut bytes, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = self.peer.read(&mut chunk) {
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            // a message: the object, then its size in bytes << 16 | the request's number, then the arguments
+            let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+            let (mut at, mut found) = (0, 0);
+            while let (Some(object), Some(head)) = (word(at), word(at + 4)) {
+                found += usize::from(object == self.popup.surface.id().protocol_id() && head & 0xffff == FRAME);
+                at += (head >> 16) as usize;
+            }
+            found
+        }
+    }
+
+    /// More pictures than there are buffers, none released: the last picture is not sent, and the compositor is asked for the callback
+    /// that pays it.
+    #[test]
+    fn a_burst_that_outruns_the_buffers_leaves_a_frame_callback_on_its_way() {
+        let mut s = Silent::new();
+        let sent = (0..64).take_while(|_| s.present().is_ok()).count();
+        assert!((1..64).contains(&sent), "{sent} pictures sent: the compositor holds every buffer after some");
+        assert_eq!(s.frame_requests(), 1, "a picture is owed after {sent} sent ones, and the compositor was asked for no callback");
+    }
+
+    /// The callback of an owed picture asks for a repaint; one that fails again is silent and asks for the next callback; one that goes
+    /// out pays, and its own callback asks for nothing.
+    #[test]
+    fn a_missed_picture_is_asked_for_again_on_every_callback_until_it_goes_out() {
+        let mut s = Silent::new();
+        while s.present().is_ok() {}
+        s.frame_requests();
+        for _ in 0..3 {
+            let wait = s.popup.debt.wait.expect("a callback is outstanding while a picture is owed");
+            assert!(s.popup.frame_done(wait), "the popup is painted again");
+            assert!(!s.popup.frame_done(wait), "a callback is served once");
+            assert_eq!(s.present(), Ok(()), "every buffer is still held: told once");
+            assert_eq!(s.frame_requests(), 1, "the retry asks for the next callback");
+        }
+        s.popup.canvas = None; // free buffers again
+        let wait = s.popup.debt.wait.expect("the callback of the last retry");
+        assert!(s.popup.frame_done(wait));
+        assert_eq!(s.present(), Ok(()));
+        assert_eq!(s.frame_requests(), 1);
+        let wait = s.popup.debt.wait.expect("the callback of the picture that went out");
+        assert!(!s.popup.frame_done(wait), "nothing is owed: no repaint");
+        assert_eq!(s.popup.debt.wait, None, "and no further callback");
+    }
+
+    /// A new size drops the debt and the wait: a late callback of the old size asks for nothing, the next picture asks for its own.
+    #[test]
+    fn a_new_size_forgets_the_owed_picture() {
+        let mut d = Debt::default();
+        let old = d.sent().expect("the first picture asks for a callback");
+        assert_eq!(d.missed(), Missed { first: true, ask: None }, "one request per surface");
+        d.forget();
+        assert!(!d.done(old));
+        let new = d.sent().expect("the picture of the new size asks for its own callback");
+        assert_ne!(new, old);
+        assert!(!d.done(old));
+        assert!(!d.done(new), "nothing is owed");
+    }
+
+    /// Before the first picture the popup is not on the screen and no callback would come: none is waited for.
+    #[test]
+    fn a_first_picture_that_fails_waits_for_no_callback() {
+        let mut d = Debt::default();
+        assert_eq!(d.missed(), Missed { first: true, ask: None });
+        assert_eq!(d.wait, None);
+        assert_eq!(d.missed(), Missed { first: false, ask: None });
+        let wait = d.sent().expect("the first picture that goes out asks for a callback");
+        assert!(!d.done(wait), "it paid what was owed");
+    }
 }

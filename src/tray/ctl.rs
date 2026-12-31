@@ -688,7 +688,7 @@ impl TrayCtl {
     fn draw_grid(&mut self, env: &mut Env<'_>) {
         let Some(g) = self.grid.as_mut() else { return };
         let (grid, look, items, cache) = (&g.grid, &self.look, &self.items, &mut self.cache);
-        if let Err(e) = g.surface.present(env.pool, |pm, dpr| grid.paint(pm, dpr, look, items, cache)) {
+        if let Err(e) = g.surface.present(env.qh, env.pool, |pm, dpr| grid.paint(pm, dpr, look, items, cache)) {
             log::error("tray-paint-failed", &[("popup", "grid"), ("error", &e)]);
         }
     }
@@ -697,7 +697,7 @@ impl TrayCtl {
         let Some(m) = self.menu.as_mut() else { return };
         let size = m.surface.size();
         let (view, look, fonts) = (&mut m.view, &self.look, &mut self.fonts);
-        if let Err(e) = m.surface.present(env.pool, |pm, dpr| view.paint(pm, dpr, (f64::from(size.0), f64::from(size.1)), look, fonts.as_mut())) {
+        if let Err(e) = m.surface.present(env.qh, env.pool, |pm, dpr| view.paint(pm, dpr, (f64::from(size.0), f64::from(size.1)), look, fonts.as_mut())) {
             log::error("tray-paint-failed", &[("popup", "menu"), ("error", &e)]);
         }
     }
@@ -713,6 +713,17 @@ impl TrayCtl {
             self.draw_grid(env);
         } else if let Some(m) = self.menu.as_mut().filter(|m| m.surface.id == id) {
             m.surface.mark_configured();
+            self.draw_menu(env);
+        }
+    }
+
+    /// The frame callback of a popup: a picture that could not be sent is painted again, from the state as it is now. A callback of a
+    /// popup that is gone finds nobody.
+    pub fn frame_done(&mut self, env: &mut Env<'_>, id: u32, wait: u32) {
+        let owes = |s: &mut PopupSurface| s.id == id && s.frame_done(wait);
+        if self.grid.as_mut().is_some_and(|g| owes(&mut g.surface)) {
+            self.draw_grid(env);
+        } else if self.menu.as_mut().is_some_and(|m| owes(&mut m.surface)) {
             self.draw_menu(env);
         }
     }
@@ -1421,6 +1432,10 @@ impl App {
 
     pub(crate) fn tray_popup_configured(&mut self, id: u32) {
         self.tray_with_env(|t, env| t.configured(env, id));
+    }
+
+    pub(crate) fn tray_popup_frame(&mut self, id: u32, wait: u32) {
+        self.tray_with_env(|t, env| t.frame_done(env, id, wait));
     }
 
     pub(crate) fn tray_popup_placed(&mut self, id: u32, rect: (i32, i32, i32, i32)) {
