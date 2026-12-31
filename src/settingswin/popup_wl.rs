@@ -506,7 +506,7 @@ impl Popup {
         self.dirty = true;
         let first = self.shown.is_none();
         if !self.unsent {
-            eprintln!("sky-panel: event=popup-frame-unsent popup={} first={first} error={why:?}", self.content.namespace());
+            crate::log::warn("popup-frame-unsent", &[("popup", &self.content.namespace()), ("first", &first.to_string()), ("error", &why)]);
         }
         self.unsent = true;
         if first { Err(format!("the popup's first frame: {why}")) } else { Ok(()) }
