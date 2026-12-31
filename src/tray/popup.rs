@@ -197,7 +197,7 @@ impl PopupSurface {
     }
 
     /// A new logical size (the grid got a row): `xdg_popup.reposition` with the same anchor, then the next picture has the new size.
-    /// Returns false when the compositor is too old for `reposition` (the caller then closes and reopens).
+    /// Returns false when the compositor is too old for `reposition` (the caller then closes the popup).
     pub fn resize(&mut self, g: &PopupGlobals<'_>, qh: &QueueHandle<App>, size: (u32, u32), place: &Place, token: u32) -> bool {
         use wayland_client::Proxy;
         if self.popup.version() < 3 {

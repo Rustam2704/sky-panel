@@ -1053,7 +1053,8 @@ impl TrayCtl {
         self.open_context_menu(env, key, x, y, origin.panel, MenuParent::Panel { layer: layer.clone(), scale120, place: origin.place });
     }
 
-    /// The list changed (a layout answer, a submenu entered or left): new size when the rows differ, then repaint.
+    /// The list changed (a layout answer, a submenu entered or left): new size when the rows differ, then repaint. A menu whose window
+    /// cannot take the new size closes, as the grid does.
     fn refit_menu(&mut self, env: &mut Env<'_>) {
         if let Some(m) = self.menu.as_mut() { m.drag = None; }
         let Some(view) = self.menu.as_ref().map(|m| m.view.clone()) else { return };
@@ -1068,7 +1069,10 @@ impl TrayCtl {
                 }
                 MenuAnchor::Place(place) => place,
             };
-            m.surface.resize(&globals, env.qh, size, &place, 1);
+            if !m.surface.resize(&globals, env.qh, size, &place, 1) {
+                self.close_menu("resize-unsupported");
+                return;
+            }
         }
         m.view.set_window_width(m.surface.size().0);
         self.draw_menu(env);
@@ -1145,7 +1149,6 @@ impl TrayCtl {
     }
 }
 
-/// The menu next to a cell: its top-right corner, growing down and to the right.
 /// The tooltip lines of an item (`StatusNotifierItem.qml:19-22`): `text` = `Title`, else `ToolTipTitle`; the dialog's main text is the
 /// `ToolTipTitle` when it differs from `text`, its sub text the `ToolTipSubTitle`. The grid draws no label under the icon (mockup 0.13), so
 /// the tooltip carries `text` as its first line. Markup (`Text.AutoText`) is reduced to its text.
@@ -1162,6 +1165,7 @@ pub fn tip_text(item: &ItemData) -> String {
     lines.join("\n")
 }
 
+/// The menu next to a cell: its top-right corner, growing down and to the right.
 fn cell_place(grid: &Grid, cell: usize) -> Place {
     let (cx, cy, cw, ch) = grid.cell_rect(cell);
     Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() }
