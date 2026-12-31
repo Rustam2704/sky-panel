@@ -991,8 +991,12 @@ fn a_failed_activation_keeps_its_reason_on_the_row() {
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(s.rows.iter().find(|r| r.name == "Alpha").unwrap().state, WifiState::Failed("status:auth".into()));
     // more signals with the device long back to idle: the row still says why
-    fake.change(failed);
-    std::thread::sleep(Duration::from_millis(50));
+    // a scan age of its own names the read this signal causes; an event handled after that read says its snapshot is published
+    let mut again = failed.clone();
+    again.devices[0].last_scan_ms = 4242;
+    fake.change(again);
+    fake.wait_read_with_scan_age(4242);
+    fake.wait_events_handled();
     assert!(handle.snapshot().rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     handle.set_menu(MenuState::Closed);
     handle.set_menu(MenuState::Open);
@@ -1597,7 +1601,8 @@ fn a_failure_while_the_menu_is_closed_is_shown_on_the_next_open() {
     // the worker looks at what is activating when the device enters prepare, before the failure replaces the picture
     fake.wait_activating_asked(1);
     fake.fail(fixture(), 5);
-    std::thread::sleep(Duration::from_millis(50));
+    // the failure is handled while the menu is still closed
+    fake.wait_events_handled();
     handle.set_menu(MenuState::Open);
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:no_address".into()));
@@ -1690,10 +1695,12 @@ fn an_sae_confirm_rejected_after_an_accepted_commit_is_the_password() {
     fake.wpa(WpaFact::State("disconnected".into()));
     assert_refused(&fake, &handle);
     fake.fail(sae_beta(), 53);
+    // the refusal is handled before the command that follows
+    fake.wait_events_handled();
     assert_quiet(&fake, 3);
-    assert_eq!(row_named(&handle.snapshot(), "Beta").state, WifiState::Failed("status:wrong_key".into()));
+    let s = wait_for(&handle, |s| row_named(s, "Beta").state == WifiState::Failed("status:wrong_key".into()));
     // the user starts it again by hand: the old failure is no longer the news
-    let key = row_named(&handle.snapshot(), "Beta").key.clone();
+    let key = row_named(&s, "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_for(&handle, |s| !s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
 }
