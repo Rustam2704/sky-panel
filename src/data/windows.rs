@@ -132,8 +132,12 @@ pub struct Window {
     pub menu_service: String,
     pub menu_path: String,
     pub mapped: bool,
-    /// `lastActivated[effective window]`, milliseconds of the host's clock; `None` = never active
+    /// `lastActivated[effective window]`, milliseconds of the host's clock; `None` = never active. The time of the row: a mark of a
+    /// transient is written here on its leader
     pub last_activated: Option<u64>,
+    /// when this window itself gained the `ACTIVE` bit last, whoever its leader was: what it brings to `last_activated` when it
+    /// becomes a row of its own
+    pub marked_at: Option<u64>,
 }
 
 impl Window {
@@ -733,6 +737,42 @@ impl Model {
         }
     }
 
+    /// A window gained the `ACTIVE` bit: the time goes to the leader at the end of the chain (:604-640) and to the window itself.
+    fn stamp(&mut self, uuid: &str, now_ms: u64) {
+        let row = self.leader_of(uuid);
+        if let Some(w) = self.slot(&row) {
+            w.last_activated = Some(now_ms);
+        }
+        if let Some(w) = self.slot(uuid) {
+            w.marked_at = Some(now_ms);
+        }
+        self.gained = Some(uuid.to_string());
+    }
+
+    /// A window that has just lost its leader is a row of its own, used when the person was last in it or in a window under it. The
+    /// leader kept that time for the whole row; a time it got from another window, or from itself, is not this row's.
+    fn stamp_new_row(&mut self, uuid: &str) {
+        let used = self.windows.iter().filter(|w| self.leader_of(&w.uuid) == uuid).filter_map(|w| w.marked_at).max();
+        if let Some(w) = self.slot(uuid) {
+            w.last_activated = w.last_activated.max(used);
+        }
+    }
+
+    /// The children of a window that goes lose their leader (`setParentWindow(nullptr)` on `unmapped`, :355) and become regular
+    /// windows. Returns those that have a row, in model order.
+    fn free_children(&mut self, gone: &str) -> Vec<String> {
+        let mut freed = Vec::new();
+        for c in self.windows.iter_mut().chain(self.pending.values_mut()).filter(|c| c.parent.as_deref() == Some(gone)) {
+            c.parent = None;
+            freed.push(c.uuid.clone());
+        }
+        for c in &freed {
+            self.stamp_new_row(c);
+        }
+        freed.retain(|c| self.window(c).is_some());
+        freed
+    }
+
     fn add_window(&mut self, w: Window, now_ms: u64, out: &mut Vec<Change>) {
         let uuid = w.uuid.clone();
         let active = w.flag(state::ACTIVE);
@@ -740,11 +780,7 @@ impl Model {
         let demanding = w.flag(state::DEMANDS_ATTENTION);
         self.windows.push(w);
         if active {
-            let eff = self.leader_of(&uuid);
-            if let Some(e) = self.slot(&eff) {
-                e.last_activated = Some(now_ms);
-            }
-            self.gained = Some(uuid.clone());
+            self.stamp(&uuid, now_ms);
         }
         out.push(Change::WindowAdded(uuid));
         if let (Some(l), true) = (leader, demanding)
@@ -758,19 +794,8 @@ impl Model {
     fn remove_window(&mut self, index: usize, out: &mut Vec<Change>) {
         let gone = self.windows.remove(index);
         let uuid = gone.uuid.clone();
-        // the children lose their leader (`setParentWindow(nullptr)` on `unmapped`, :355): they become regular windows
-        let orphans: Vec<String> = self.windows.iter().filter(|c| c.parent.as_deref() == Some(uuid.as_str())).map(|c| c.uuid.clone()).collect();
-        for o in &orphans {
-            if let Some(c) = self.slot(o) {
-                c.parent = None;
-            }
-        }
-        for c in self.pending.values_mut() {
-            if c.parent.as_deref() == Some(uuid.as_str()) {
-                c.parent = None;
-            }
-        }
-        out.push(Change::WindowRemoved(uuid.clone()));
+        let orphans = self.free_children(&uuid);
+        out.push(Change::WindowRemoved(uuid));
         // a transient that demanded attention no longer does so for its leader (:540-560)
         if let Some(leader) = gone.parent.as_ref()
             && gone.flag(state::DEMANDS_ATTENTION)
@@ -792,6 +817,9 @@ impl Model {
         let demanding = self.slot(uuid).is_some_and(|w| w.flag(state::DEMANDS_ATTENTION));
         if let Some(w) = self.slot(uuid) {
             w.parent = new.clone();
+        }
+        if new.is_none() {
+            self.stamp_new_row(uuid);
         }
         // a window that is still pending has no row to name
         if in_model {
@@ -852,14 +880,10 @@ impl Model {
         if !roles.is_empty() {
             out.push(Change::WindowChanged(uuid.to_string(), roles));
         }
-        // the active window (:604-640): the time stamp goes to the leader at the end of the chain
+        // the active window (:604-640)
         if diff & state::ACTIVE != 0 {
             if flags & state::ACTIVE != 0 {
-                let eff = self.leader_of(uuid);
-                if let Some(e) = self.slot(&eff) {
-                    e.last_activated = Some(now_ms);
-                }
-                self.gained = Some(uuid.to_string());
+                self.stamp(uuid, now_ms);
             }
             self.refresh_active(out);
         }
@@ -1244,6 +1268,54 @@ mod tests {
         win(&mut m, "{launcher}", SHELL_APP_ID, state::SKIPTASKBAR);
         m.apply(Event::Window { uuid: "{launcher}".into(), event: WindowEvent::State(state::SKIPTASKBAR | state::ACTIVE) }, 2000);
         assert_eq!(m.last_used(&sc), Some("{mid}"));
+    }
+
+    /// The person was in `uuid` at `now_ms`: it gains the mark and loses it again (a menu of the panel took the keyboard).
+    fn used_at(m: &mut Model, uuid: &str, now_ms: u64) {
+        for flags in [state::ACTIVE, 0] {
+            m.apply(Event::Window { uuid: uuid.into(), event: WindowEvent::State(flags) }, now_ms);
+        }
+    }
+
+    fn last_activated(m: &Model, uuid: &str) -> Option<u64> {
+        m.window(uuid).and_then(|w| w.last_activated)
+    }
+
+    #[test]
+    fn a_dialog_that_outlives_its_window_is_the_window_used_last() {
+        let sc = screens();
+        let mut m = lead_and_dialog();
+        win(&mut m, "{other}", "foot", 0);
+        used_at(&mut m, "{other}", 500);
+        used_at(&mut m, "{dlg}", 1000);
+        assert_eq!((m.last_used(&sc), last_activated(&m, "{dlg}")), (Some("{lead}"), None), "while the leader lives the time is the leader's");
+        ev(&mut m, "{lead}", WindowEvent::Unmapped);
+        assert_eq!((m.last_used(&sc), last_activated(&m, "{dlg}")), (Some("{dlg}"), Some(1000)));
+    }
+
+    #[test]
+    fn a_window_that_becomes_a_row_brings_the_time_of_its_own_part() {
+        let sc = screens();
+        // the link is cut while the leader lives: the leader was used after the dialog and stays the window used last
+        let mut m = lead_and_dialog();
+        used_at(&mut m, "{dlg}", 1000);
+        used_at(&mut m, "{lead}", 2000);
+        ev(&mut m, "{dlg}", WindowEvent::Parent(None));
+        assert_eq!((m.last_used(&sc), last_activated(&m, "{dlg}")), (Some("{lead}"), Some(1000)));
+        // two dialogs of one leader: the one the person was in, not the one opened later
+        let mut m = lead_and_dialog();
+        win(&mut m, "{later}", "kate", 0);
+        ev(&mut m, "{later}", WindowEvent::Parent(Some("{lead}".into())));
+        used_at(&mut m, "{dlg}", 1000);
+        ev(&mut m, "{lead}", WindowEvent::Unmapped);
+        assert_eq!((m.last_used(&sc), last_activated(&m, "{later}")), (Some("{dlg}"), None));
+        // a dialog of the dialog: the time goes to the row, the window at the end of the chain that is left
+        let mut m = lead_and_dialog();
+        win(&mut m, "{sub}", "kate", 0);
+        ev(&mut m, "{sub}", WindowEvent::Parent(Some("{dlg}".into())));
+        used_at(&mut m, "{sub}", 1000);
+        ev(&mut m, "{lead}", WindowEvent::Unmapped);
+        assert_eq!((m.last_used(&sc), last_activated(&m, "{dlg}"), last_activated(&m, "{sub}")), (Some("{dlg}"), Some(1000), None));
     }
 
     #[test]
