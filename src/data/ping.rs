@@ -10,8 +10,8 @@
 //!   Where the sysctl forbids it the original's ping would fail the same way (no raw capability either): the worker does not start,
 //!   the pinger is not `alive()`, and the engine's 5 s route look restarts it, exactly as it restarted a dead `ping`.
 //! * `-O` of iputils (`ping_common.c`, `pinger()`): before every send, if the packet sent last has not been answered, print `no
-//!   answer yet`. The worker does the same (a lost sample is recorded one interval late) and records every echo reply it receives
-//!   with the round-trip time of its own send time (a late reply is still a sample, as `ping` printed it).
+//!   answer yet`. The worker does the same (a lost sample is recorded one interval late) and records the first echo reply to each
+//!   of the last 64 requests with the round-trip time of its own send time (a late reply is still a sample, as `ping` printed it).
 //! * The round-trip time is taken from the kernel's socket stamps (`SO_TIMESTAMPING`: the reply's receive stamp minus the request's
 //!   send stamp), not from the thread's clock around `send` and after its wake: under CPU load the thread's times are late by its
 //!   wait for the CPU (REGISTER P262, CRITIC-0400). `ping(8)` says it prints the "network round trip time" unless `-U` asks for
@@ -21,8 +21,9 @@
 //!   `CANCEL_ON_SET` in the worker's poll says so, and the requests in flight at a step are neither samples nor losses. A kernel
 //!   that refuses the per-send id of the send stamps (`SCM_TS_OPT_ID`, Linux < 6.13) makes the socket drop the send stamps on the
 //!   first refused `sendmsg` (logged once, `ping-stamps`); the send time is then the clock just before `send`.
-//! * Not copied (not verified against the iputils source, which is not in this tree): `DUP!` replies are recorded once; a failed
-//!   `sendto` (no route) records nothing and the next tick tries again (iputils may exit there; the engine would restart it).
+//! * Not copied (not verified against the iputils source, which is not in this tree): a request answered more than once (`DUP!`) is
+//!   one sample, whichever request it is; a failed `sendto` (no route) records nothing and the next tick tries again (iputils may
+//!   exit there; the engine would restart it).
 //!
 //! The reader of the samples is [`Pinger::summary`] (the statistics of `Pinger.summary`); the sender/receiver loop is generic over a
 //! [`Wire`] so tests drive it with a socket pair instead of the network.
@@ -533,20 +534,26 @@ pub fn printed_like_ping(ms: f64) -> f64 {
 /// samples nor losses (a send time on the old timeline minus a receive stamp on the new one would be a sample like -3600000 ms).
 /// It is looked for when its descriptor wakes the loop and again before every reply becomes a sample: a step between the wake and
 /// the read of the reply is seen there.
-fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
-    let mut seq: u16 = 0;
+fn run<W: Wire>(wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
+    run_after(0, wire, tick, stop, samples, alive, mono_now);
+}
+
+/// [`run`] whose first request has the number after `seq` (tests start it near the end of the numbers).
+fn run_after<W: Wire>(mut seq: u16, mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
+    // the send times of the requests not answered yet, the last 64 at most: the reply that becomes a sample takes the entry away, a
+    // recorded loss leaves it (the late reply is still a sample)
     let mut sent: HashMap<u16, Nanos> = HashMap::new();
-    let mut settled_last = true;
+    // the request the next tick has to account for: `None` when nothing was sent yet, the last send failed, or its loss is recorded
+    let mut unaccounted: Option<u16> = None;
     let mut send_error: Option<String> = None;
     let mut due = true;
     'outer: loop {
         if due {
             due = false;
-            if seq > 0 && !settled_last
+            if unaccounted.take().is_some_and(|last| sent.contains_key(&last))
                 && let Ok(mut s) = samples.lock()
             {
                 s.push(mono_now(), None);
-                settled_last = true;
             }
             let try_seq = seq.wrapping_add(1);
             // the send time until the kernel's send stamp replaces it: the moment before the packet leaves (read after `send`, it would
@@ -558,7 +565,7 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                         log::info("ping-send", &[("state", "recovered")]);
                     }
                     seq = try_seq;
-                    settled_last = false;
+                    unaccounted = Some(seq);
                     sent.insert(seq, sent_at);
                     sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
                 }
@@ -596,7 +603,7 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
         if stopped {
             break;
         }
-        if stepped && discard_on_step(&mut wire, &mut sent, &mut settled_last).is_err() {
+        if stepped && discard_on_step(&mut wire, &mut sent, &mut unaccounted).is_err() {
             break;
         }
         if readable {
@@ -610,19 +617,13 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                         }
                     }
                     Ok(Some(Heard::Reply { seq: got, at: received })) => {
-                        match discard_on_step(&mut wire, &mut sent, &mut settled_last) {
+                        match discard_on_step(&mut wire, &mut sent, &mut unaccounted) {
                             Ok(false) => {}
                             Ok(true) => continue,
                             Err(()) => break 'outer,
                         }
-                        let Some(at) = sent.get(&got).copied() else { continue };
-                        // a duplicate of an answered packet is not a new sample
-                        if got == seq {
-                            if settled_last {
-                                continue;
-                            }
-                            settled_last = true;
-                        }
+                        // no entry: answered already (a duplicate is not a new sample), too old, or never sent
+                        let Some(at) = sent.remove(&got) else { continue };
                         if let Ok(mut s) = samples.lock() {
                             s.push(mono_now(), Some(printed_like_ping((received - at) as f64 / 1e6)));
                         }
@@ -653,15 +654,15 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
     alive.store(false, Ordering::SeqCst);
 }
 
-/// When the wire's clock was set: forget the send times of the requests in flight (on the old timeline); the last request is
-/// settled, so it is not recorded as lost either. `Ok(true)` when the clock was set; `Err` (logged) when the step descriptor fails.
-fn discard_on_step<W: Wire>(wire: &mut W, sent: &mut HashMap<u16, Nanos>, settled_last: &mut bool) -> Result<bool, ()> {
+/// When the wire's clock was set: forget the send times of the requests in flight (on the old timeline) and the request the next tick
+/// has to account for, so it is not recorded as lost either. `Ok(true)` when the clock was set; `Err` (logged) when the step descriptor fails.
+fn discard_on_step<W: Wire>(wire: &mut W, sent: &mut HashMap<u16, Nanos>, unaccounted: &mut Option<u16>) -> Result<bool, ()> {
     match wire.clock_stepped() {
         Ok(false) => Ok(false),
         Ok(true) => {
             log::info("ping-clock", &[("state", "set"), ("dropped", &sent.len().to_string())]);
             sent.clear();
-            *settled_last = true;
+            *unaccounted = None;
             Ok(true)
         }
         Err(e) => {
@@ -1081,6 +1082,121 @@ mod tests {
             worker.join().expect("worker ends");
         });
         assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
+    }
+
+    #[test]
+    fn a_second_reply_to_an_older_request_is_not_a_sample() {
+        let (wire, far, clock, _steps) = pair();
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        let s = |sec: f64| (sec * 1e9).round() as Nanos;
+        let reply = |seq: u16, at: f64| far.send(&heard(0, seq, s(at))).map(|_| ()).expect("reply");
+        clock.store(s(100.0), Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| 100.0));
+            let stop_worker = StopOnDrop(&stop);
+            let mut b = [0u8; 2];
+            far.recv(&mut b).expect("echo 1");
+            reply(1, 100.250);
+            clock.store(s(200.0), Ordering::SeqCst);
+            interval(&tick);
+            far.recv(&mut b).expect("echo 2");
+            assert_eq!(u16::from_be_bytes(b), 2);
+            // the network repeats the reply to 1 after request 2 has left
+            reply(1, 100.500);
+            reply(1, 100.750);
+            reply(2, 200.050);
+            interval(&tick);
+            far.recv(&mut b).expect("echo 3");
+            let got: Vec<Option<f64>> = samples.lock().expect("lock").items.iter().map(|(_, r)| *r).collect();
+            assert_eq!(got, [Some(250.0), Some(50.0)], "one sample per request");
+            drop(stop_worker);
+            worker.join().expect("worker ends");
+        });
+    }
+
+    #[test]
+    fn a_late_reply_is_a_sample_also_when_the_send_after_its_request_failed() {
+        /// A [`PairWire`] whose second send finds no route; every attempt is told before its result.
+        struct NoRouteOnce {
+            pair: PairWire,
+            attempts: usize,
+            attempted: std::sync::mpsc::Sender<usize>,
+        }
+
+        impl Wire for NoRouteOnce {
+            fn now(&self) -> Nanos {
+                self.pair.now()
+            }
+            fn send(&mut self, _seq: u16) -> std::io::Result<()> {
+                self.attempts += 1;
+                let _ = self.attempted.send(self.attempts);
+                if self.attempts == 2 { Err(std::io::Error::other("no route")) } else { Ok(()) }
+            }
+            fn fd(&self) -> BorrowedFd<'_> {
+                self.pair.fd()
+            }
+            fn recv(&mut self) -> std::io::Result<Option<Heard>> {
+                self.pair.recv()
+            }
+        }
+
+        let (pair, far, clock, _steps) = pair();
+        let (attempted, attempts) = std::sync::mpsc::channel();
+        let attempt = |n: usize| assert_eq!(attempts.recv_timeout(Duration::from_secs(5)).expect("send attempt"), n);
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        let s = |sec: f64| (sec * 1e9).round() as Nanos;
+        clock.store(s(100.0), Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(NoRouteOnce { pair, attempts: 0, attempted }, &tick, &stop, &samples, &alive, &|| 100.0));
+            let stop_worker = StopOnDrop(&stop);
+            attempt(1);
+            interval(&tick);
+            // the loss of request 1 is recorded before the attempt that fails; its reply comes after both
+            attempt(2);
+            far.send(&heard(0, 1, s(101.250))).expect("reply");
+            interval(&tick);
+            attempt(3);
+            let got: Vec<Option<f64>> = samples.lock().expect("lock").items.iter().map(|(_, r)| *r).collect();
+            assert_eq!(got, [None, Some(1250.0)], "the loss, then the late reply");
+            drop(stop_worker);
+            worker.join().expect("worker ends");
+        });
+    }
+
+    #[test]
+    fn an_unanswered_request_is_a_lost_sample_whatever_its_number() {
+        let (wire, far, clock, _steps) = pair();
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        let s = |sec: f64| (sec * 1e9).round() as Nanos;
+        clock.store(s(100.0), Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_after(u16::MAX - 1, wire, &tick, &stop, &samples, &alive, &|| 100.0));
+            let stop_worker = StopOnDrop(&stop);
+            let mut b = [0u8; 2];
+            far.recv(&mut b).expect("the last number");
+            assert_eq!(u16::from_be_bytes(b), u16::MAX);
+            far.send(&heard(0, u16::MAX, s(100.250))).expect("reply");
+            interval(&tick);
+            far.recv(&mut b).expect("the number after it");
+            assert_eq!(u16::from_be_bytes(b), 0);
+            // no reply to 0
+            interval(&tick);
+            far.recv(&mut b).expect("echo 1");
+            assert_eq!(u16::from_be_bytes(b), 1);
+            let got: Vec<Option<f64>> = samples.lock().expect("lock").items.iter().map(|(_, r)| *r).collect();
+            assert_eq!(got, [Some(250.0), None], "request 0 is lost like any other");
+            drop(stop_worker);
+            worker.join().expect("worker ends");
+        });
     }
 
     #[test]
