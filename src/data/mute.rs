@@ -24,29 +24,38 @@ impl Dev { fn id(&self) -> String { format!("{}.{}", self.name, self.port) } }
 pub enum Effect { SetMute { kind: Kind, index: u32, muted: bool }, Save }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pressed { pub muted: bool, pub percent: Option<u32> }
+/// Two facts about one device: what the server last said of it, and the panel's own last mute command that no answer has shown
+/// yet. The server confirms a command before the device has carried it out, so an answer may still show the state before it.
+struct Known { said: Dev, owed: Option<bool> }
+impl Known {
+    /// What the device is taken to be: the commanded value until an answer shows it, then what the server says.
+    fn muted(&self) -> bool { self.owed.unwrap_or(self.said.muted) }
+}
 #[derive(Default)]
-pub struct Machine { pub output: Mode, pub microphone: Mode, devices: [HashMap<u32, Dev>; 2] }
+pub struct Machine { pub output: Mode, pub microphone: Mode, devices: [HashMap<u32, Known>; 2] }
 impl Machine {
     pub fn mode(&self, kind: Kind) -> &Mode { match kind { Kind::Output => &self.output, Kind::Microphone => &self.microphone } }
     fn mode_mut(&mut self, kind: Kind) -> &mut Mode { match kind { Kind::Output => &mut self.output, Kind::Microphone => &mut self.microphone } }
     pub fn fresh_connection(&mut self) { self.devices = Default::default(); }
+    /// The one place a mute command is made: it is sent, and owed by the server until an answer shows it. A command that changes
+    /// nothing owes nothing: no answer would come to settle it.
+    fn command(&mut self, kind: Kind, index: u32, muted: bool, effects: &mut Vec<Effect>) {
+        effects.push(Effect::SetMute { kind, index, muted });
+        if let Some(known) = self.devices[kind.slot()].get_mut(&index) && known.muted() != muted { known.owed = Some(muted); }
+    }
     fn apply(&mut self, kind: Kind, index: u32, on: bool, effects: &mut Vec<Effect>) {
-        let Some(dev) = self.devices[kind.slot()].get(&index) else { return };
-        let id = dev.id();
-        let muted = dev.muted;
+        let Some(known) = self.devices[kind.slot()].get(&index) else { return };
+        let id = known.said.id();
+        let muted = known.muted();
         let mode = self.mode_mut(kind);
         if on && !muted {
             if !mode.muted_by_mode.contains(&id) { mode.muted_by_mode.push(id); effects.push(Effect::Save); }
-            effects.push(Effect::SetMute { kind, index, muted: true });
+            self.command(kind, index, true, effects);
         } else if !on && mode.muted_by_mode.contains(&id) {
             mode.muted_by_mode.retain(|known| known != &id);
             effects.push(Effect::Save);
-            effects.push(Effect::SetMute { kind, index, muted: false });
+            self.command(kind, index, false, effects);
         }
-        if let Some(target) = effects.iter().rev().find_map(|effect| match effect {
-            Effect::SetMute { kind: target_kind, index: target_index, muted } if *target_kind == kind && *target_index == index => Some(*muted),
-            _ => None,
-        }) && let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = target; }
     }
     fn change_mode(&mut self, kind: Kind, on: bool) -> Vec<Effect> {
         let mut effects = Vec::new();
@@ -56,40 +65,42 @@ impl Machine {
         effects
     }
     pub fn device(&mut self, kind: Kind, index: u32, dev: Dev) -> Vec<Effect> {
-        let previous = self.devices[kind.slot()].insert(index, dev.clone());
+        let previous = self.devices[kind.slot()].remove(&index);
+        // An answer that shows the commanded value settles it; one that differs is older than the command and no news of the mute.
+        // A command is owed for the port it was sent for: on another port the device is a new one to the mode ([`Dev::id`]).
+        let owed = previous.as_ref().filter(|old| old.said.port == dev.port).and_then(|old| old.owed).filter(|&owed| owed != dev.muted);
+        let known = Known { said: dev, owed };
+        let (port, muted) = (known.said.port, known.muted());
+        let volume_changed = previous.as_ref().is_some_and(|old| old.said.volume != known.said.volume);
+        self.devices[kind.slot()].insert(index, known);
         let mut effects = Vec::new();
         match previous {
             None => self.apply(kind, index, self.mode(kind).on, &mut effects),
-            Some(old) if old.port != dev.port => self.apply(kind, index, self.mode(kind).on, &mut effects),
-            Some(old) if self.mode(kind).on && (old.volume != dev.volume || (old.muted && !dev.muted)) => effects.extend(self.change_mode(kind, false)),
+            Some(old) if old.said.port != port => self.apply(kind, index, self.mode(kind).on, &mut effects),
+            Some(old) if self.mode(kind).on && (volume_changed || (old.muted() && !muted)) => effects.extend(self.change_mode(kind, false)),
             _ => {}
         }
         effects
     }
     pub fn gone(&mut self, kind: Kind, index: u32) { self.devices[kind.slot()].remove(&index); }
     pub fn default_index(&self, kind: Kind, name: &str) -> Option<u32> {
-        self.devices[kind.slot()].iter().find_map(|(&index, dev)| (dev.name == name).then_some(index))
+        self.devices[kind.slot()].iter().find_map(|(&index, known)| (known.said.name == name).then_some(index))
     }
     pub fn press(&mut self, kind: Kind, default_index: Option<u32>) -> (Vec<Effect>, Option<Pressed>) {
         let Some(index) = default_index else { return (Vec::new(), None) };
-        let Some(dev) = self.devices[kind.slot()].get(&index) else { return (Vec::new(), None) };
-        let was_muted = dev.muted;
-        let percent = dev.volume.first().copied().map(crate::data::pulse::percent_of);
+        let Some(known) = self.devices[kind.slot()].get(&index) else { return (Vec::new(), None) };
+        let was_muted = known.muted();
+        let percent = known.said.volume.first().copied().map(crate::data::pulse::percent_of);
         if !was_muted { return (self.change_mode(kind, true), Some(Pressed { muted: true, percent })); }
         let mut effects = self.change_mode(kind, false);
-        if !effects.contains(&Effect::SetMute { kind, index, muted: false }) {
-            effects.push(Effect::SetMute { kind, index, muted: false });
-        }
-        if let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = false; }
+        if !effects.contains(&Effect::SetMute { kind, index, muted: false }) { self.command(kind, index, false, &mut effects); }
         (effects, Some(Pressed { muted: false, percent }))
     }
     pub fn set(&mut self, kind: Kind, on: bool, default_index: Option<u32>) -> Vec<Effect> {
         if on { self.change_mode(kind, true) } else {
             let mut effects = self.change_mode(kind, false);
-            if let Some(index) = default_index.filter(|i| self.devices[kind.slot()].get(i).is_some_and(|d| d.muted))
-                && !effects.contains(&Effect::SetMute { kind, index, muted: false }) {
-                effects.push(Effect::SetMute { kind, index, muted: false });
-                if let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = false; }
+            if let Some(index) = default_index.filter(|i| self.devices[kind.slot()].get(i).is_some_and(Known::muted)) {
+                self.command(kind, index, false, &mut effects);
             }
             effects
         }
@@ -353,6 +364,39 @@ mod tests {
         assert!(m.press(Kind::Output, Some(1)).1.unwrap().muted);
         assert!(!m.press(Kind::Output, Some(1)).1.unwrap().muted);
         assert!(!m.output.on);
+    }
+    #[test]
+    fn an_answer_older_than_the_modes_own_mute_is_not_someone_unmuting() {
+        for kind in [Kind::Output, Kind::Microphone] {
+            let mut m = Machine::default();
+            m.device(kind, 1, dev("built-in", 0, false, 65536));
+            m.press(kind, Some(1));
+            m.device(kind, 1, dev("built-in", 0, true, 65536));
+            let plugged = || dev("headset", 0, false, 65536);
+            assert!(m.device(kind, 2, plugged()).contains(&Effect::SetMute { kind, index: 2, muted: true }));
+            for _ in 0..2 {
+                assert_eq!(m.device(kind, 2, plugged()), [], "the mute is on its way");
+                assert!(m.mode(kind).on);
+            }
+            assert_eq!(m.device(kind, 2, dev("headset", 0, true, 65536)), []);
+            assert!(m.mode(kind).on);
+            let effects = m.device(kind, 2, plugged());
+            assert!(!m.mode(kind).on, "someone unmuted it");
+            assert!(effects.contains(&Effect::SetMute { kind, index: 1, muted: false }));
+            assert_eq!(m.device(kind, 2, dev("headset", 0, true, 65536)), []);
+            assert!(!m.press(kind, Some(2)).1.unwrap().muted, "someone muted it: nothing was owed for a device that was unmuted already");
+        }
+    }
+    #[test]
+    fn a_changed_volume_ends_the_mode_before_the_mute_is_seen_too() {
+        let mut m = Machine::default();
+        m.device(Kind::Output, 1, dev("a", 0, false, 65536));
+        m.press(Kind::Output, Some(1));
+        let effects = m.device(Kind::Output, 1, dev("a", 0, false, 32768));
+        assert!(!m.output.on);
+        assert!(effects.contains(&Effect::SetMute { kind: Kind::Output, index: 1, muted: false }));
+        assert_eq!(m.device(Kind::Output, 1, dev("a", 0, true, 32768)), [], "the mute shows, the unmute is on its way");
+        assert!(m.press(Kind::Output, Some(1)).1.unwrap().muted, "the device is taken to be unmuted");
     }
     #[test]
     fn config_roundtrip_and_preservation() {
