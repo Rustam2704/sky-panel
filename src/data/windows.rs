@@ -347,7 +347,7 @@ pub struct Model {
     pending: BTreeMap<String, Window>,
     stacking: Vec<String>,
     /// the effective (leader) window that is active: worked out from the windows' own `ACTIVE` bits and parent links, written by
-    /// [`Model::refresh_active`] alone
+    /// [`Model::refresh_active`] alone (a reset drops it with the whole model)
     active: Option<String>,
     /// the window of the model that gained the `ACTIVE` bit last; it may have lost the bit or be gone since
     gained: Option<String>,
@@ -592,7 +592,6 @@ impl Model {
                 // the timeout is the session's setting, not a fact of the connection that went away
                 *self = Model { startup_timeout_ms: self.startup_timeout_ms, ..Model::default() };
                 out.push(Change::Reset);
-                self.refresh_active(&mut out);
             }
         }
         out
@@ -716,7 +715,7 @@ impl Model {
     /// mark before the old one lost it) the one that gained it last counts. A leader that is still pending has no row: none is active
     /// until its `initial_state`. Called at the end of every path that changes the bit of a window of the model, a parent link (a
     /// pending window's too: [`Model::leader_of`] walks through it) or the set of windows; when the answer changed, names the window
-    /// whose `IsActive` is to be read again.
+    /// whose `IsActive` is to be read again. [`Event::Reset`] has nothing to work out: the new model has no window and no active row.
     ///
     /// Here the panel leaves the original: `waylandtasksmodel.cpp` (:604-640) corrects its `activeWindow` only when a bit changes, by
     /// the leader the window has at that moment. A leader that closed under its active dialog left no row active there, a parent
