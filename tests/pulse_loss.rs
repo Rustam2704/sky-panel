@@ -495,7 +495,9 @@ fn a_question_the_server_never_answers_is_given_up_by_the_library() {
     st.freeze_pulse();
     let asked = Instant::now();
     assert_eq!(press(&h.mute(), Kind::Output).recv_timeout(Duration::from_secs(45)), Ok(true), "the question was not given up");
-    println!("given up after {:?}", asked.elapsed());
+    // the library's reply timeout is about 30 s: an answer well before it is some other failure, not the question given up
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_secs(20), "answered after {waited:?}: the library did not wait for its reply timeout");
     // the library failed the question and not the connection: the server that works again is heard over the same one
     st.thaw_pulse();
     st.pactl(&["set-sink-volume", "t1", "33%"]);
