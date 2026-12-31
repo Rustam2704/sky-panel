@@ -1362,10 +1362,14 @@ impl<'a> Gui<'a> {
         toggled.then_some(!checked)
     }
 
-    /// A horizontal slider; `Some(v)` while the user changes the value (pointer drag, Left / Right by `step`).
+    /// A horizontal slider; `Some(v)` while the user changes the value (pointer drag, Left / Right by `step`). A dialog that opens over
+    /// the window ends the drag: with the button still held when it closes, the slider moves again only from a new press.
     pub fn slider(&mut self, id: &str, r: Rect, value: f64, min: f64, max: f64, step: f64) -> Option<f64> {
         let id = self.id(id);
         self.focusable(id, true);
+        if self.blocked && self.st.active == Some(id) {
+            self.st.active = None;
+        }
         let hit = self.hit(r);
         let track = Rect::new(r.x + 8.0, r.y, (r.w - 16.0).max(1.0), r.h);
         let at = |x: f64| min + ((x - track.x) / track.w).clamp(0.0, 1.0) * (max - min);
@@ -1871,6 +1875,30 @@ mod tests {
             assert_eq!(pass(&mut gst, Ev::Move(88.0, 60.0)).0, None, "press at {x}: the slider follows a pointer that presses nothing");
             assert_eq!(pass(&mut gst, Ev::Move(60.0, 25.0)).1, hovered, "press at {x}: the button under the pointer shows no hover");
         }
+    }
+
+    #[test]
+    fn a_dialog_over_the_window_ends_the_drag_of_a_slider() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        // the track is 100 px long: x = 18 is 0, x = 118 is 100
+        let mut pass = |gst: &mut GuiState, ev: Option<Ev>, blocked: bool| {
+            let paint = ev.is_none();
+            let mut g = Gui::new(&mut rig.ui, &mut pm, gst, &rig.pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint });
+            g.blocked = blocked;
+            let moved = g.slider("s", Rect::new(10.0, 50.0, 116.0, 20.0), 50.0, 0.0, 100.0, 1.0);
+            (moved, g.finish())
+        };
+        let mut gst = GuiState::default();
+        assert_eq!(pass(&mut gst, Some(Ev::Down(68.0, 60.0)), false), (Some(50.0), true));
+        assert_eq!(pass(&mut gst, Some(Ev::Move(78.0, 60.0)), false), (Some(60.0), true), "the drag is in progress");
+        assert_eq!(pass(&mut gst, Some(Ev::Move(88.0, 60.0)), true), (None, false), "the slider follows the pointer under the dialog");
+        assert_eq!(pass(&mut gst, Some(Ev::Move(98.0, 60.0)), false), (None, false), "the dialog closed and the drag came back by itself");
+        pass(&mut gst, Some(Ev::Up(98.0, 60.0)), false);
+        assert_eq!(pass(&mut gst, Some(Ev::Down(98.0, 60.0)), false), (Some(80.0), true), "a new press drags again");
+        // the pointer rests while the dialog is there: the frame that shows it ends the drag
+        pass(&mut gst, None, true);
+        assert_eq!(pass(&mut gst, Some(Ev::Move(108.0, 60.0)), false), (None, false), "the drag outlived a dialog the pointer did not move under");
     }
 
     #[test]
