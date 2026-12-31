@@ -692,19 +692,26 @@ impl Worker {
                 };
                 self.gone = None;
                 let device = row.device_path.clone();
-                let generation = *self.generations.entry(device.clone()).and_modify(|n| *n += 1).or_insert(1);
+                let action = command_action(&command, &row, &self.raw, self.connecting(&device, &key));
                 // the user starts something else: what failed before is no longer the news
                 self.errors.remove(&key);
                 self.failures.remove(&row.key.connection_path);
                 self.failures.remove(&row.ssid);
                 if self.last_failure.as_ref().is_some_and(|f| f.ssid == row.ssid) { self.last_failure = None; }
+                // a disconnect of a network that is not in use (pressed on an older picture) is that row's news and nothing more: the
+                // device goes on with what the user did ask of it, and the record and the answer of that stay valid
+                if let (WifiCommand::Deactivate { .. }, Err(error)) = (&command, &action) {
+                    self.errors.insert(key, error.clone());
+                    self.changed = true;
+                    return;
+                }
+                let generation = *self.generations.entry(device.clone()).and_modify(|n| *n += 1).or_insert(1);
                 if let Some(previous) = self.pending_by_device.insert(device.clone(), key.clone()) {
                     self.pending.remove(&previous);
                 }
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     self.pending.insert(key.clone());
                 }
-                let action = command_action(&command, &row, &self.raw, self.connecting(&device, &key));
                 // whatever the device was doing for the previous command is no longer wanted: a disconnect starts no attempt of its own
                 self.attempts.remove(&device);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {

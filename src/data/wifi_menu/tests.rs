@@ -2275,13 +2275,27 @@ fn a_disconnect_between_the_connect_answer_and_the_next_read_is_sent() {
     assert!(matches!(&sent[1..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
 }
 
+/// Every call that a worker driven by hand has issued so far. The calls go out in the order they were issued: one more is issued, and
+/// when it has come, so have all before it.
+fn calls_so_far(worker: &mut worker::Worker, fake: &Fake) -> Vec<NmAction> {
+    worker.handle(worker::Message::Command(WifiCommand::SetWireless(true)));
+    let mut calls = wait_actions(fake, 1);
+    while !matches!(calls.last(), Some(NmAction::SetWireless(true))) {
+        calls = wait_actions(fake, calls.len() + 1);
+    }
+    calls.pop();
+    calls
+}
+
 /// "Disconnect" of Beta after its connect call was answered and NetworkManager read once more: the read says `data`, or fails with
-/// `error`. The device is never seen on Beta's activation. The answer of the disconnect and the calls that followed the connect.
+/// `error`. The device is never seen on Beta's activation. The answer of the disconnect (the menu's own refusal makes no call and
+/// is read from the row) and the calls that followed the connect.
 fn disconnect_after_a_read(data: NmData, error: Option<&str>) -> (Result<String, String>, Vec<NmAction>) {
     use worker::{Message, Worker};
     let fake = Arc::new(Fake::new(sae_beta()));
     let (tx, messages) = mpsc::channel();
-    let mut worker = Worker::new(fake.clone(), tx, Arc::default(), Box::new(|| {}), Duration::from_secs(60));
+    let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
+    let mut worker = Worker::new(fake.clone(), tx, latest.clone(), Box::new(|| {}), Duration::from_secs(60));
     worker.handle(Message::Menu(MenuState::Open));
     worker.read();
     let key = build_rows(&sae_beta(), "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
@@ -2291,8 +2305,17 @@ fn disconnect_after_a_read(data: NmData, error: Option<&str>) -> (Result<String,
     *fake.read_error.lock().unwrap() = error.map(String::from);
     worker.read();
     worker.handle(Message::Command(WifiCommand::Deactivate { key }));
-    let Message::Done { result, .. } = next_done(&messages) else { unreachable!() };
-    (result, fake.actions().split_off(1))
+    let sent = calls_so_far(&mut worker, &fake).split_off(1);
+    if !sent.is_empty() {
+        let Message::Done { result, .. } = next_done(&messages) else { unreachable!() };
+        return (result, sent);
+    }
+    // what the row says of the press stays there when the network is idle again
+    *fake.data.lock().unwrap() = sae_beta();
+    worker.read();
+    worker.publish();
+    let WifiState::Failed(refusal) = row_named(&latest.lock().unwrap(), "Beta").state.clone() else { panic!("neither a call nor a refusal") };
+    (Err(refusal), sent)
 }
 
 /// Another program connected another network before the device was seen on the menu's own: once NetworkManager was read after the
@@ -2355,14 +2378,7 @@ fn at_the_deadline(data: NmData, error: Option<&str>) -> (Vec<NmAction>, WifiSna
     worker.expire_attempts();
     worker.publish();
     let snapshot = latest.lock().unwrap().clone();
-    // the calls go out in the order they were issued: what the deadline had caused stands before this one
-    worker.handle(Message::Command(WifiCommand::SetWireless(true)));
-    let mut sent = wait_actions(&fake, 2);
-    while !matches!(sent.last(), Some(NmAction::SetWireless(true))) {
-        sent = wait_actions(&fake, sent.len() + 1);
-    }
-    sent.pop();
-    (sent.split_off(1), snapshot)
+    (calls_so_far(&mut worker, &fake).split_off(1), snapshot)
 }
 
 /// The deadline of an attempt the device never started: NetworkManager is asked whether its activation still exists. One that is gone
@@ -2379,6 +2395,39 @@ fn an_attempt_whose_activation_is_gone_ends_without_a_word_at_its_deadline() {
         let (sent, s) = at_the_deadline(data, error);
         assert!(matches!(&sent[..], [NmAction::Deactivate { active }] if active == "/A/new"), "{error:?}: {sent:?}");
         assert!(s.last_failure.as_ref().is_some_and(|f| f.timeout && f.ssid == "Beta"), "{error:?}: {:?}", s.last_failure);
+    }
+}
+
+/// "Disconnect" of Alpha, which is not in use (a press from an older frame of the menu), while a new network the user asked for is on
+/// its way: the press is refused on Alpha's row and takes nothing from the other network, whose trial profile is kept once it has
+/// connected. Neither the attempt nor the answer it may still wait for is touched.
+#[test]
+fn a_refused_disconnect_leaves_the_attempt_in_progress_alone() {
+    use worker::{Message, Worker};
+    for answered in [true, false] {
+        let fake = Arc::new(Fake::new(with_gamma()));
+        let (tx, messages) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
+        let mut worker = Worker::new(fake.clone(), tx, latest.clone(), Box::new(|| {}), Duration::from_secs(60));
+        worker.handle(Message::Menu(MenuState::Open));
+        worker.read();
+        let rows = build_rows(&with_gamma(), "", &HashMap::new(), &HashSet::new());
+        let key = |name: &str| rows.iter().find(|r| r.name == name).unwrap().key.clone();
+        worker.handle(Message::Command(WifiCommand::AddAndActivate { key: key("Gamma"), psk: "right-key-123".into() }));
+        let answer = next_done(&messages);
+        let disconnect = Message::Command(WifiCommand::Deactivate { key: key("Alpha") });
+        for message in if answered { [answer, disconnect] } else { [disconnect, answer] } {
+            worker.handle(message);
+        }
+        let trial = trying(with_gamma(), "Gamma");
+        for (data, new, old) in [(trial.clone(), 40, 30), (trial.clone(), 50, 40), (trial.clone(), 70, 50), (connected(trial), 100, 90)] {
+            *fake.data.lock().unwrap() = data;
+            worker.handle(Message::Event(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason: 0 }));
+        }
+        let sent = calls_so_far(&mut worker, &fake);
+        assert!(matches!(&sent[1..], [NmAction::Persist { connection, replace: None }] if connection == "/C/trial"), "answered {answered}: {sent:?}");
+        worker.publish();
+        assert_eq!(row_named(&latest.lock().unwrap(), "Alpha").state, WifiState::Failed("Network is not active".into()), "answered {answered}");
     }
 }
 
