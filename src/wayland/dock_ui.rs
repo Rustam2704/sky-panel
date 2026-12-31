@@ -598,7 +598,6 @@ impl App {
         self.launch(at, plan);
     }
 
-    /// Launch a `runapp::Plan` with the activation token of the last interaction at panel `at`.
     /// The Telegram toggle's result (lines 69-72 of the original): `none` or no answer starts Telegram through the launch path (its own
     /// transient unit, an activation token for the panel `at` that was clicked); `shown` / `hid` were done by KWin.
     pub(crate) fn telegram_toggled(&mut self, at: usize, toggled: Toggled) {
@@ -611,6 +610,7 @@ impl App {
         }
     }
 
+    /// Launch a `runapp::Plan` with the activation token of the last interaction at panel `at`.
     pub(crate) fn launch(&mut self, at: usize, plan: runapp::Plan) {
         let surface = self.panels.get(at).map(|p| p.surface().clone());
         // The keyboard and pointer normally share a seat; prefer the device that supplied the last interaction.
