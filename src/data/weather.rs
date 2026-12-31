@@ -738,6 +738,17 @@ fn timespec(secs: f64) -> rustix::time::Timespec {
     rustix::time::Timespec { tv_sec: total / 1_000_000_000, tv_nsec: total % 1_000_000_000 }
 }
 
+/// What the worker knows of another fetch.
+#[derive(Clone, Copy, PartialEq)]
+enum OtherFetch {
+    /// none is under way
+    None,
+    /// one is, and its end wakes the worker
+    Heard,
+    /// one is, and nothing will tell of its end: the worker has to look again by itself
+    Unheard,
+}
+
 /// «Another fetcher let go of the lock» as an event of the worker: a thread that waits for the lock itself (a blocking `flock`) and then
 /// writes the worker's eventfd. The file's own events do not tell it: the kernel sends the notice of a close BEFORE it removes the lock
 /// of the closed file, so a worker woken by it may find the lock still held and hear nothing more, and a lock let go without a close
@@ -754,14 +765,16 @@ impl<'a> LockWait<'a> {
         LockWait { paths, wake, out: Arc::default() }
     }
 
-    /// Is another fetch under way? When it is, its end wakes the worker. A waiter that is out answers for the lock: it holds the lock
-    /// itself for a moment, and a request of ours begun in that moment would take it for another fetcher.
-    fn held(&self) -> bool {
-        let held = self.out.load(Ordering::SeqCst) || fetching(self.paths);
-        if held {
-            self.arm();
+    /// Is another fetch under way? When it is, a waiter is sent out for its end. A waiter that is out answers for the lock: it holds the
+    /// lock itself for a moment, and a request of ours begun in that moment would take it for another fetcher.
+    fn look(&self) -> OtherFetch {
+        if !self.out.load(Ordering::SeqCst) && !fetching(self.paths) {
+            OtherFetch::None
+        } else if self.arm() {
+            OtherFetch::Heard
+        } else {
+            OtherFetch::Unheard
         }
-        held
     }
 
     /// Send the waiter out, unless one is. True: a waiter is out, and its wake comes when the lock was let go, not before. False: the lock
@@ -886,7 +899,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
         // taken before the files are read: what the asker wrote before asking is seen
         let asked = std::mem::take(&mut *locked(&door.asked));
         // asked before the files are read: a request that is over has left its record
-        let under_way = gap.is_some() && other.held();
+        let under_way = gap.is_some() && other.look() != OtherFetch::None;
         let state = State::load(&paths);
         let snap = state.snapshot(t);
         if last.as_ref() != Some(&snap) {
@@ -927,24 +940,26 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
             }
         }
         if state.wants_fetch(t) {
-            if other.held() {
-                // another fetch (the menu's Python run): its end is an event
-            // (a last request later than now: the clock was set back, and the gap would last as long as it was moved)
-            } else if (0.0..ATTEMPT_GAP_SECS).contains(&(t - last_attempt)) {
-                due = Some(last_attempt + ATTEMPT_GAP_SECS);
-            } else {
-                let result = fetch_now(&paths, http.as_ref(), &*now, false);
-                let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
-                crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
-                if !matches!(result, Ok(Fetched::Busy)) {
-                    last_attempt = t;
-                    continue;
-                }
-                // Another fetch began between the look and the request, and nobody was asked for anything: when that fetch ends without a
-                // result, the request is made at once. Where nothing tells of its end, the gap is what keeps the tries apart.
-                if !other.arm() {
-                    last_attempt = t;
-                    due = Some(t + ATTEMPT_GAP_SECS);
+            match other.look() {
+                // the menu's run: its end is an event
+                OtherFetch::Heard => {}
+                OtherFetch::Unheard => due = Some(t + ATTEMPT_GAP_SECS),
+                // (a last request later than now: the clock was set back, and the gap would last as long as it was moved)
+                OtherFetch::None if (0.0..ATTEMPT_GAP_SECS).contains(&(t - last_attempt)) => due = Some(last_attempt + ATTEMPT_GAP_SECS),
+                OtherFetch::None => {
+                    let result = fetch_now(&paths, http.as_ref(), &*now, false);
+                    let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
+                    crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
+                    if !matches!(result, Ok(Fetched::Busy)) {
+                        last_attempt = t;
+                        continue;
+                    }
+                    // Another fetch began between the look and the request, and nobody was asked for anything: when that fetch ends without a
+                    // result, the request is made at once. Where nothing tells of its end, the gap is what keeps the tries apart.
+                    if !other.arm() {
+                        last_attempt = t;
+                        due = Some(t + ATTEMPT_GAP_SECS);
+                    }
                 }
             }
         } else {

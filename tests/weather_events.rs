@@ -619,6 +619,54 @@ fn a_refused_request_is_repeated_after_the_gap_where_the_lock_cannot_be_waited_f
     drop(holder);
 }
 
+/// The lock is found held and the thread that waits for its end cannot be started; the holder dies without a result. Nothing tells the
+/// worker, so it looks again by itself when the gap has passed. The threads are refused by the system (`RLIMIT_NPROC`), to a process of its
+/// own: the limit would hold for every test of this one.
+#[test]
+fn a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent() {
+    const ALONE: &str = "SKY_PANEL_TEST_NO_THREADS";
+    if std::env::var_os(ALONE).is_none() {
+        let name = "a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent";
+        let run = std::process::Command::new(std::env::current_exe().expect("exe")).args(["--exact", name, "--nocapture"]).env(ALONE, "1").output().expect("run");
+        let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let (_dir, paths) = sandbox("lock-no-waiter");
+    let t = weather::wall_now();
+    put(&paths.cache, &cache_text(5.0, t));
+    let holder = hold_lock(&paths);
+    let watch = || Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_NOWRITE);
+    let (looks, looked) = (watch(), watch());
+    let clock = Arc::new(Mutex::new(t));
+    let (gone, holder_gone) = channel::<()>();
+    let (time, holder_gone) = (Arc::clone(&clock), Mutex::new(holder_gone));
+    let now = move || {
+        // the first question for the time after the look at the held lock: the holder goes, then the gap passes
+        if looked.count(inotify::ReadFlags::CLOSE_NOWRITE) > 0 && holder_gone.lock().expect("lock").recv().is_ok() {
+            *time.lock().expect("lock") += weather::ATTEMPT_GAP_SECS;
+        }
+        *time.lock().expect("lock")
+    };
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, rx) = start(&paths, &fake, Arc::new(now));
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 5)).is_some());
+    // the worker runs; from here on no thread starts
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nproc);
+    rustix::process::setrlimit(rustix::process::Resource::Nproc, rustix::process::Rlimit { current: Some(0), ..limit }).expect("limit");
+    assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "a thread was started under the limit");
+    *clock.lock().expect("lock") = t + weather::MAX_AGE + 1.0;
+    h.nudge();
+    assert!(looks.wait(), "the worker looked at the lock");
+    drop(holder);
+    gone.send(()).expect("the clock");
+    drop(gone);
+    let got = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8));
+    assert!(got.is_some(), "no reading after the holder ended, requests: {}", fake.calls.load(Ordering::SeqCst));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
 #[test]
 fn the_dim_arrives_as_an_event_at_three_hours() {
     let (_dir, paths) = sandbox("dim");
