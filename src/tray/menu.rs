@@ -17,6 +17,7 @@
 //! per level (deviation M-4.1-4: Plasma opens a cascaded QMenu).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect as SkRect, Stroke, Transform};
@@ -346,16 +347,14 @@ impl MenuView {
     }
 
     /// Rows with their top edge and height, logical px inside the list (below the top pad).
-    pub fn row_boxes(rows: &[Row]) -> Vec<(f64, f64)> {
+    pub fn row_boxes(rows: &[Row]) -> impl Iterator<Item = (f64, f64)> {
         let mut y = PAD;
-        rows.iter()
-            .map(|r| {
-                let h = if matches!(r, Row::Separator) { SEP_H } else { ROW_H };
-                let b = (y, h);
-                y += h + (ROW_STEP - ROW_H);
-                b
-            })
-            .collect()
+        rows.iter().map(move |r| {
+            let h = if matches!(r, Row::Separator) { SEP_H } else { ROW_H };
+            let b = (y, h);
+            y += h + (ROW_STEP - ROW_H);
+            b
+        })
     }
 
     /// The height of the list for `rows`.
@@ -421,7 +420,7 @@ impl MenuView {
         }
         let y = y + self.scroll;
         let rows = self.rows();
-        Self::row_boxes(rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
+        Self::row_boxes(rows).position(|(top, h)| y >= top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
     }
 
     /// The lit row: the one a press at the pointer's place takes, when it can be lit. It is worked out from that place whenever it is
@@ -560,6 +559,11 @@ fn fill_rect(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, rgb: (u8, u8, u8),
 
 /// A rounded rectangle (device px) filled with `rgb` at `alpha`.
 pub fn fill_round(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, r: f64, rgb: (u8, u8, u8), alpha: f32) {
+    fill_round_moved(pm, x, y, w, h, r, rgb, alpha, Transform::identity());
+}
+
+/// The same, moved by `by` after its outline is made.
+fn fill_round_moved(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, r: f64, rgb: (u8, u8, u8), alpha: f32, by: Transform) {
     let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
     let r = (r as f32).min(w / 2.0).min(h / 2.0);
     let mut pb = PathBuilder::new();
@@ -577,15 +581,27 @@ pub fn fill_round(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, r: f64, rgb: 
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (alpha * 255.0).round() as u8));
     paint.anti_alias = true;
-    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    pm.fill_path(&path, &paint, FillRule::Winding, by, None);
 }
 
-fn stroke_path(pm: &mut Pixmap, path: &tiny_skia::Path, rgb: (u8, u8, u8), alpha: f32, width: f32) {
+fn stroke_path(pm: &mut Pixmap, path: &tiny_skia::Path, rgb: (u8, u8, u8), alpha: f32, width: f32, by: Transform) {
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (alpha * 255.0).round() as u8));
     paint.anti_alias = true;
     let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-    pm.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+    pm.stroke_path(path, &paint, &stroke, by, None);
+}
+
+/// What a pixmap shows of the list.
+#[derive(Clone, Debug, PartialEq)]
+struct Part {
+    rows: Range<usize>,
+    /// the line of the list, device px, that is the first one of the pixmap
+    top: f64,
+    /// the same line in logical px
+    text_top: f64,
+    /// how many lines, device px
+    height: u32,
 }
 
 impl MenuView {
@@ -605,6 +621,32 @@ impl MenuView {
         self.labels = Some((width.to_bits(), labels));
     }
 
+    /// The height of the whole list, device px.
+    fn device_height(&self, dpr: f64) -> f64 {
+        (Self::height(&self.rows) * dpr).ceil()
+    }
+
+    /// The rows that reach into a window `h` device px high between its paddings, each of them whole, and the lines they and that part
+    /// of the window take. However long the list is, this is the window, the two rows it cuts and
+    /// a few lines more at most.
+    fn part_shown(&self, dpr: f64, h: f64) -> Part {
+        let up = (self.scroll * dpr).round();
+        let (from, to) = (up + PAD * dpr, up + h - PAD * dpr);
+        // a row that touches the part by a fraction of a px has a line in it
+        let above = Self::row_boxes(&self.rows).take_while(|(top, h)| (top + h) * dpr <= from - 1.0).count();
+        let (mut end, mut top, mut bottom) = (above, from.floor(), to.ceil());
+        for (row_top, row_h) in Self::row_boxes(&self.rows).skip(above).take_while(|(top, _)| top * dpr < to + 1.0) {
+            end += 1;
+            top = top.min((row_top * dpr).floor());
+            bottom = bottom.max(((row_top + row_h) * dpr).ceil());
+        }
+        // the text is placed in logical px: the first line is one that is whole in them too, so that no letter falls on another fraction
+        let whole = (1..=120).map(f64::from).find(|px| (px * dpr - (px * dpr).round()).abs() < 1e-6).unwrap_or(1.0);
+        let steps = (top / (whole * dpr).round()).floor();
+        let top = steps * (whole * dpr).round();
+        Part { rows: above..end, top, text_top: steps * whole, height: (bottom - top).max(1.0) as u32 }
+    }
+
     /// Paint the whole list into `pm` (device px; `size` is the logical size the popup has). Background, 1 device px border, rows.
     pub fn paint(&mut self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, fonts: Option<&mut Fonts>) {
         let mut fonts = fonts;
@@ -613,31 +655,35 @@ impl MenuView {
         }
         look.paint_frame(pm);
         if self.scroll_end() > 0.0 {
-            // the rows go to a sheet of the whole list; the window shows a part of it inside its padding, and a mark says where
-            let Some(mut sheet) = Pixmap::new(pm.width(), (Self::height(&self.rows) * dpr).ceil() as u32) else { return };
-            self.paint_rows(&mut sheet, dpr, size, look, fonts);
+            // the rows the window shows go to a sheet; the window takes from it what is inside its padding, and a mark says where that is
             let (pad, h) = (PAD * dpr, f64::from(pm.height()));
+            let shown = self.part_shown(dpr, h);
+            let Some(mut sheet) = Pixmap::new(pm.width(), shown.height) else { return };
+            self.paint_rows(&mut sheet, dpr, size, look, fonts, &shown);
             let up = (self.scroll * dpr).round();
             if let Some(part) = SkRect::from_xywh(0.0, pad as f32, pm.width() as f32, (h - 2.0 * pad) as f32) {
                 let paint = Paint {
-                    shader: tiny_skia::Pattern::new(sheet.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(0.0, -up as f32)),
+                    shader: tiny_skia::Pattern::new(sheet.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(0.0, (shown.top - up) as f32)),
                     anti_alias: false,
                     ..Paint::default()
                 };
                 pm.fill_rect(part, &paint, Transform::identity(), None);
             }
             let track = h - 2.0 * pad;
-            let mark = (track * h / f64::from(sheet.height())).max(18.0 * dpr);
+            let mark = (track * h / self.device_height(dpr)).max(18.0 * dpr);
             let at = pad + (track - mark) * self.scroll / self.scroll_end();
             fill_round(pm, f64::from(pm.width()) - 5.0 * dpr, at, 3.0 * dpr, mark, 1.5 * dpr, (look.text.0, look.text.1, look.text.2), 0.4);
             return;
         }
-        self.paint_rows(pm, dpr, size, look, fonts);
+        let whole = Part { rows: 0..self.rows.len(), top: 0.0, text_top: 0.0, height: pm.height() };
+        self.paint_rows(pm, dpr, size, look, fonts, &whole);
     }
 
-    fn paint_rows(&self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, mut fonts: Option<&mut Fonts>) {
+    /// Paint the rows of `part` into `pm`, whose first line is `part.top` of the list. An outline is made where the row stands in the list and
+    /// moved by whole px afterwards: its edges fall on the same fractions of a px whatever the part is.
+    fn paint_rows(&self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, mut fonts: Option<&mut Fonts>, part: &Part) {
         let rows = self.rows();
-        let boxes = Self::row_boxes(rows);
+        let by = Transform::from_translate(0.0, -part.top as f32);
         let labels = self.labels.as_ref().map(|(_, labels)| labels.as_slice());
         let d = |v: f64| v * dpr;
         let text = [look.text.0, look.text.1, look.text.2, 255];
@@ -648,15 +694,15 @@ impl MenuView {
         if rows.is_empty() {
             return;
         }
-        for (i, (row, (top, h))) in rows.iter().zip(boxes).enumerate() {
+        for (i, (row, (top, h))) in rows.iter().zip(Self::row_boxes(rows)).enumerate().take(part.rows.end).skip(part.rows.start) {
             let hovered = lit == Some(i);
             match row {
                 Row::Separator => {
-                    fill_rect(pm, d(PAD + 2.0), d(top + (h - 1.0) / 2.0).round(), d(inner_w - 4.0), (dpr).round().max(1.0), (look.border.0, look.border.1, look.border.2), 1.0);
+                    fill_rect(pm, d(PAD + 2.0), d(top + (h - 1.0) / 2.0).round() - part.top, d(inner_w - 4.0), (dpr).round().max(1.0), (look.border.0, look.border.1, look.border.2), 1.0);
                 }
                 Row::Back(_) => {
                     if hovered {
-                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER);
+                        fill_round_moved(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER, by);
                     }
                     let mut p = PathBuilder::new();
                     let (cx, cy) = (d(PAD + LEFT + 4.0), d(top + h / 2.0));
@@ -664,16 +710,16 @@ impl MenuView {
                     p.line_to(cx as f32 - d(2.0) as f32, cy as f32);
                     p.line_to(cx as f32 + d(3.0) as f32, cy as f32 + d(5.0) as f32);
                     if let Some(path) = p.finish() {
-                        stroke_path(pm, &path, ink, 0.8, (1.6 * dpr) as f32);
+                        stroke_path(pm, &path, ink, 0.8, (1.6 * dpr) as f32, by);
                     }
                     if let Some(f) = fonts.as_deref_mut()
                         && let Some(label) = labels.and_then(|labels| labels[i].as_deref()) {
-                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top, h, 0.8);
+                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top - part.text_top, h, 0.8);
                     }
                 }
                 Row::Item(m) => {
                     if hovered {
-                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER);
+                        fill_round_moved(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER, by);
                     }
                     let alpha = if m.enabled { 1.0 } else { 0.4 };
                     let (cx, cy) = (d(PAD + LEFT + MARK_W / 2.0 - 2.0), d(top + h / 2.0));
@@ -684,7 +730,7 @@ impl MenuView {
                             p.line_to(cx as f32 - d(1.5) as f32, cy as f32 + d(3.5) as f32);
                             p.line_to(cx as f32 + d(5.0) as f32, cy as f32 - d(4.0) as f32);
                             if let Some(path) = p.finish() {
-                                stroke_path(pm, &path, ink, alpha, (1.8 * dpr) as f32);
+                                stroke_path(pm, &path, ink, alpha, (1.8 * dpr) as f32, by);
                             }
                         }
                         Toggle::Radio(true) => {
@@ -692,14 +738,14 @@ impl MenuView {
                                 let mut paint = Paint::default();
                                 paint.set_color(Color::from_rgba8(ink.0, ink.1, ink.2, (alpha * 255.0) as u8));
                                 paint.anti_alias = true;
-                                pm.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
+                                pm.fill_path(&c, &paint, FillRule::Winding, by, None);
                             }
                         }
                         _ => {}
                     }
                     if let Some(f) = fonts.as_deref_mut()
                         && let Some(label) = labels.and_then(|labels| labels[i].as_deref()) {
-                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top, h, f64::from(alpha));
+                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top - part.text_top, h, f64::from(alpha));
                     }
                     if m.submenu {
                         let (ax, ay) = (d(PAD + inner_w - RIGHT - 6.0), d(top + h / 2.0));
@@ -708,7 +754,7 @@ impl MenuView {
                         p.line_to(ax as f32 + d(3.0) as f32, ay as f32);
                         p.line_to(ax as f32 - d(2.0) as f32, ay as f32 + d(5.0) as f32);
                         if let Some(path) = p.finish() {
-                            stroke_path(pm, &path, ink, 0.8 * alpha, (1.6 * dpr) as f32);
+                            stroke_path(pm, &path, ink, 0.8 * alpha, (1.6 * dpr) as f32, by);
                         }
                     }
                 }
@@ -863,7 +909,7 @@ mod tests {
 
     /// The middle of row `i`, where the window shows it.
     fn over(v: &MenuView, i: usize) -> Option<(f64, f64)> {
-        let (top, h) = MenuView::row_boxes(v.rows())[i];
+        let (top, h) = MenuView::row_boxes(v.rows()).nth(i)?;
         Some((20.0, top + h / 2.0 - v.scroll()))
     }
 
@@ -911,6 +957,126 @@ mod tests {
         assert!(paint(5, -5.0) != paint(29, -5.0));
     }
 
+    /// The picture as it was made before only the shown rows were drawn: a sheet of the whole list, and the window's part of it.
+    fn paint_whole(v: &mut MenuView, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, mut fonts: Option<&mut Fonts>) {
+        if let Some(f) = fonts.as_deref_mut() {
+            v.cache_labels(size.0, f);
+        }
+        look.paint_frame(pm);
+        let whole = Part { rows: 0..v.rows.len(), top: 0.0, text_top: 0.0, height: (MenuView::height(&v.rows) * dpr).ceil() as u32 };
+        let mut sheet = Pixmap::new(pm.width(), whole.height).expect("sheet");
+        v.paint_rows(&mut sheet, dpr, size, look, fonts, &whole);
+        let (pad, h) = (PAD * dpr, f64::from(pm.height()));
+        let up = (v.scroll * dpr).round();
+        let part = SkRect::from_xywh(0.0, pad as f32, pm.width() as f32, (h - 2.0 * pad) as f32).expect("part");
+        let paint = Paint {
+            shader: tiny_skia::Pattern::new(sheet.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(0.0, -up as f32)),
+            anti_alias: false,
+            ..Paint::default()
+        };
+        pm.fill_rect(part, &paint, Transform::identity(), None);
+        let track = h - 2.0 * pad;
+        let mark = (track * h / f64::from(sheet.height())).max(18.0 * dpr);
+        let at = pad + (track - mark) * v.scroll / v.scroll_end();
+        fill_round(pm, f64::from(pm.width()) - 5.0 * dpr, at, 3.0 * dpr, mark, 1.5 * dpr, (look.text.0, look.text.1, look.text.2), 0.4);
+    }
+
+    /// 30 rows of every kind.
+    fn mixed() -> Vec<MenuItem> {
+        (1..=30)
+            .map(|id| match id % 7 {
+                1 => MenuItem { toggle: Toggle::Check(true), ..leaf(id, &format!("Check {id}")) },
+                2 => MenuItem { toggle: Toggle::Radio(true), ..leaf(id, &format!("Radio {id}")) },
+                3 => MenuItem { submenu: true, ..leaf(id, &format!("Submenu {id}")) },
+                4 => MenuItem { enabled: false, ..leaf(id, &format!("Disabled {id}")) },
+                5 if id == 12 => sep(id),
+                _ => leaf(id, &format!("Entry {id} gjpqy")),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_shown_rows_alone_make_the_picture_the_whole_list_made() {
+        let look = Look::default();
+        let mut loaded: Vec<Option<Fonts>> = ["Noto Sans", "Inter"].map(|family| Fonts::load(&|k| std::env::var(k).ok(), family).ok()).into_iter().filter(Option::is_some).collect();
+        loaded.push(None);
+        let mut wrong = Vec::new();
+        for dpr in [1.0, 1.4] {
+            let size = (260.0, 384.0);
+            let new = || Pixmap::new((size.0 * dpr) as u32, (size.1 * dpr) as u32).expect("pixmap");
+            // a submenu: its Back row is one of the kinds
+            let entry = MenuItem { submenu: true, children: mixed(), ..leaf(100, "More") };
+            let mut v = MenuView::new(MenuItem { children: vec![entry], ..sample() });
+            v.set_limit(384);
+            assert_eq!(v.pick(0), Pick::Enter(100));
+            for to in [0.0, 37.3, f64::MAX] {
+                v.scroll_to(to);
+                // the first row of the window, which is cut when the list is scrolled
+                v.point_at(Some((20.0, 8.0)));
+                assert!(v.hover().is_some());
+                for fonts in &mut loaded {
+                    let (mut now, mut before) = (new(), new());
+                    v.paint(&mut now, dpr, size, &look, fonts.as_mut());
+                    paint_whole(&mut v, &mut before, dpr, size, &look, fonts.as_mut());
+                    let differ = now.pixels().iter().zip(before.pixels()).filter(|(a, b)| a != b).count();
+                    if differ > 0 {
+                        wrong.push(format!("dpr {dpr} scroll {} font {:?}: {differ} px", v.scroll(), fonts.as_ref().map(|f| &f.family)));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} pictures differ:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    // one px of a row in Inter was another one while the part began at a line that is no whole logical px
+    #[test]
+    fn a_row_is_drawn_the_same_in_every_part_of_the_list() {
+        let (look, dpr, size) = (Look::default(), 1.4, (200.0, 384.0));
+        for family in ["Inter", "Noto Sans"] {
+            let Ok(mut fonts) = Fonts::load(&|k| std::env::var(k).ok(), family) else { continue };
+            let mut v = MenuView::new(long(60));
+            v.set_limit(384);
+            v.cache_labels(size.0, &mut fonts);
+            let mut draw = |v: &MenuView, part: &Part| {
+                let mut pm = Pixmap::new((size.0 * dpr) as u32, part.height).expect("pixmap");
+                v.paint_rows(&mut pm, dpr, size, &look, Some(&mut fonts), part);
+                pm
+            };
+            let whole = draw(&v, &Part { rows: 0..60, top: 0.0, text_top: 0.0, height: v.device_height(dpr) as u32 });
+            let line = whole.width() as usize * 4;
+            for to in [0.0, 100.1, 500.3, 1500.0] {
+                v.scroll_to(to);
+                let part = v.part_shown(dpr, (size.1 * dpr).ceil());
+                let pm = draw(&v, &part);
+                for (i, (top, h)) in MenuView::row_boxes(v.rows()).enumerate().filter(|(i, _)| part.rows.contains(i)) {
+                    let (from, to, up) = ((top * dpr).floor() as usize, ((top + h) * dpr).ceil() as usize, part.top as usize);
+                    assert!(whole.data()[from * line..to * line] == pm.data()[(from - up) * line..(to - up) * line], "{family}, row {i} of the part {part:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_draws_the_rows_it_can_hold_and_the_two_cut_ones() {
+        let mut v = MenuView::new(long(2000));
+        v.set_limit(384);
+        let (dpr, h) = (1.4, (384.0f64 * 1.4).ceil());
+        let holds = ((384.0 - 2.0 * PAD) / ROW_STEP).floor() as usize;
+        for to in [0.0, 37.3, 36_000.0, 50_123.4, f64::MAX] {
+            v.scroll_to(to);
+            let part = v.part_shown(dpr, h);
+            assert!(part.rows.len() <= holds + 2, "scroll {to}: {:?}", part.rows);
+            assert!(f64::from(part.height) <= h + 2.0 * ROW_STEP * dpr, "scroll {to}: {} lines", part.height);
+            // none is missed
+            let (from, end) = (v.scroll() + PAD, v.scroll() + 384.0 - PAD);
+            for (i, (top, rh)) in MenuView::row_boxes(v.rows()).enumerate() {
+                assert!(part.rows.contains(&i) || top + rh <= from || top >= end, "scroll {to}: row {i} is not drawn");
+            }
+        }
+        v.scroll_to(0.0);
+        assert_eq!((v.device_height(dpr), v.part_shown(dpr, h)), (100_814.0, Part { rows: 0..11, top: 7.0, text_top: 5.0, height: 553 }));
+    }
+
     #[test]
     fn a_menu_brings_no_more_entries_than_the_bound() {
         let leaf = |id: i32| Value::from((id, HashMap::<String, Value<'_>>::new(), Vec::<Value<'_>>::new()));
@@ -946,7 +1112,7 @@ mod tests {
     #[test]
     fn geometry_follows_the_dock_list_rows() {
         let view = MenuView::new(sample());
-        let boxes = MenuView::row_boxes(view.rows());
+        let boxes: Vec<(f64, f64)> = MenuView::row_boxes(view.rows()).collect();
         assert_eq!(boxes[0], (6.0, 34.0));
         assert_eq!(boxes[1], (42.0, 9.0), "a separator after a 36 px step");
         assert_eq!(boxes[2], (42.0 + 9.0 + 2.0, 34.0));
