@@ -3,7 +3,8 @@
 //! - categories "Icons" then "Look" (the plasmoids' `config.qml`, `ConfigModel`), the Icons page first (config.qml:6-14);
 //! - Apply is enabled once the page signalled a change (`wasConfigurationChangedSignalSent`, :40, :166-170) and is cleared by Apply, OK
 //!   and by opening a page (:467, :459, :143);
-//! - OK = apply and close (:456-461); Apply = `saveConfig()` (:464-469);
+//! - OK = apply and close (:456-461); Apply = `saveConfig()` (:464-469); while the last write stands refused, OK and the prompt's Apply
+//!   leave the window on the page that shows the error;
 //! - Cancel, Escape and the window's close button = `closing()` (:42-49, :80-85): with Apply enabled the "Apply Settings" prompt opens
 //!   (Apply / Discard / Cancel, :382-402) and the window stays; otherwise it closes;
 //! - choosing another category with Apply enabled asks the same (:287-296); Discard opens the page anyway, the old page's session is closed
@@ -217,11 +218,18 @@ impl Shell {
         self.seen_runs = 0;
     }
 
-    /// `applyAction`: `saveConfig()`, the button is disabled again.
-    pub(crate) fn apply(&mut self) {
+    /// `applyAction`: `saveConfig()`, the button is disabled again. False when the page's last write was refused: what was written before
+    /// it is saved, but the page has to stay, with the text that is not written and with the error it shows (`Session::error`).
+    pub(crate) fn apply(&mut self) -> bool {
         if let Page::Icons(p) = &mut self.page { p.commit_pending_text(); }
-        if let Some(session) = self.page.session() { session.save(); }
         self.apply_enabled = false;
+        match self.page.session() {
+            Some(session) => {
+                session.save();
+                session.error.is_none()
+            }
+            None => true,
+        }
     }
 
     /// `closing()` (:42-49): false when the prompt took over.
@@ -315,8 +323,9 @@ impl Shell {
         g.blocked = false;
         if ok || key_ok {
             // acceptAction: apply, then close (the session is saved, nothing to restore)
-            self.apply();
-            self.quit = true;
+            if self.apply() {
+                self.quit = true;
+            }
         } else if apply {
             self.apply();
         } else if cancel || key_cancel {
@@ -376,9 +385,12 @@ impl Shell {
         let _ = with_alpha;
         let _ = Align::Left;
         if apply || enter {
-            // onApplied: applyAction, then discarded()
-            self.apply();
-            self.discarded(target);
+            // onApplied: applyAction, then discarded(); a refused write goes back to the page, where its error is
+            if self.apply() {
+                self.discarded(target);
+            } else {
+                self.prompt = None;
+            }
         } else if discard {
             self.discarded(target);
         } else if cancel || esc {
@@ -507,6 +519,7 @@ impl Shell {
 mod tests {
     use super::*;
     use super::super::session::system_runner;
+    use crate::cli::Outcome;
     use crate::settingswin::input::{Ev, Key, Mods};
     use crate::settingswin::kit::{GuiState, Pal, Pass, id_of};
     use crate::wayland::surfaces::Ui;
@@ -645,5 +658,140 @@ mod tests {
 
         assert!(pos_p_apply < pos_p_discard, "prompt.apply must precede prompt.discard in Tab order");
         assert!(pos_p_discard < pos_p_cancel, "prompt.discard must precede prompt.cancel in Tab order");
+    }
+
+    /// A settings window without a screen over one command item; `refused` says which writes the helper refuses, by their first argument.
+    struct Stand {
+        ui: Ui,
+        pal: Pal,
+        gst: GuiState,
+        shell: Shell,
+    }
+
+    impl Stand {
+        fn new(refused: fn(&str) -> bool) -> Stand {
+            let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+            let env = |k: &str| std::env::var(k).ok();
+            let session = crate::data::sessionconfig::SessionConfig::read(&env);
+            let factory = move || {
+                let mut state = serde_json::json!({
+                    "items": [{"kind": "command", "id": "one", "color": null, "font": null, "gap": 0, "scale": 1.0, "visible": true}],
+                    "look": {},
+                });
+                // a folder under a file cannot be made: the session's backup is not written anywhere
+                Runner::new(std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/none")), move |cmd: &[String]| {
+                    if cmd[0] == "set" {
+                        if refused(&cmd[1]) {
+                            return Outcome { code: 1, stdout: String::new(), stderr: "refused".to_string() };
+                        }
+                        let (path, value) = cmd[1].split_once('=').expect("path=value");
+                        state["items"][0][path.rsplit('.').next().expect("a key")] = value.into();
+                    }
+                    Outcome { code: 0, stdout: state.to_string(), stderr: String::new() }
+                })
+            };
+            let mut stand = Stand {
+                ui: Ui::load(&env, text, &session).expect("ui"),
+                pal: Pal::from_theme(text),
+                gst: GuiState::default(),
+                shell: Shell::new(Box::new(factory)),
+            };
+            stand.click(260.0, 60.0);
+            stand
+        }
+
+        fn pass(&mut self, ev: Option<Ev>) {
+            let mut pm = Pixmap::new(900, 700).expect("pm");
+            let mut g = Gui::new(&mut self.ui, &mut pm, &mut self.gst, &self.pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: false });
+            self.shell.frame(&mut g, Rect::new(0.0, 0.0, 900.0, 700.0));
+            g.finish();
+        }
+
+        fn click(&mut self, x: f64, y: f64) {
+            self.pass(Some(Ev::Down(x, y)));
+            self.pass(Some(Ev::Up(x, y)));
+            self.pass(None);
+        }
+
+        fn click_ok(&mut self) {
+            self.click(628.0, 674.0);
+        }
+
+        /// Types into the item's first text field: the widgets get the focus in turn until one of them has text to be written.
+        fn type_text(&mut self) {
+            for id in self.gst.order.clone() {
+                self.gst.focus = Some(id);
+                self.pass(None);
+                self.pass(Some(Ev::Text("q".to_string())));
+                if self.pending() {
+                    return;
+                }
+            }
+            panic!("no text field on the page");
+        }
+
+        fn pending(&self) -> bool {
+            matches!(&self.shell.page, Page::Icons(p) if p.pending_text())
+        }
+
+        fn error(&mut self) -> Option<String> {
+            self.shell.page.session().and_then(|s| s.error.clone())
+        }
+    }
+
+    #[test]
+    fn ok_closes_the_window_once_the_typed_text_is_written() {
+        let mut stand = Stand::new(|_| false);
+        stand.type_text();
+        stand.click_ok();
+        assert!(!stand.pending(), "the text is written");
+        assert!(stand.shell.quit);
+    }
+
+    #[test]
+    fn ok_keeps_the_window_and_the_typed_text_when_the_write_is_refused() {
+        let mut stand = Stand::new(|_| true);
+        stand.type_text();
+        stand.click_ok();
+        assert!(!stand.shell.quit, "the window closed over a text that was not written");
+        assert!(stand.pending(), "the text stays in its field");
+        assert_eq!(stand.error().as_deref(), Some("refused"));
+        assert!(stand.shell.apply_enabled, "there is still something to apply");
+    }
+
+    #[test]
+    fn apply_in_the_question_returns_to_the_page_when_the_write_is_refused() {
+        for target in [None, Some(PageId::Look)] {
+            let mut stand = Stand::new(|_| true);
+            stand.type_text();
+            match target {
+                None => stand.shell.request_close(),
+                Some(id) => stand.shell.open_category(id),
+            }
+            assert_eq!(stand.shell.prompt, Some(target), "the question is open");
+            stand.pass(Some(Ev::Key(Key::Enter, Mods::default())));
+            stand.pass(None);
+            assert!(!stand.shell.quit, "{target:?}: the window closed over a text that was not written");
+            assert_eq!(stand.shell.current(), PageId::Icons, "{target:?}: the page with the text went away");
+            assert_eq!(stand.shell.prompt, None, "{target:?}: the page and its error are in sight again");
+            assert!(stand.pending(), "{target:?}: the text stays in its field");
+            assert_eq!(stand.error().as_deref(), Some("refused"), "{target:?}");
+            assert!(stand.shell.apply_enabled, "{target:?}: there is still something to apply");
+        }
+    }
+
+    /// The number is written, and refused, when the press on OK takes the focus from its box, so OK itself has nothing left to write.
+    #[test]
+    fn ok_keeps_the_window_when_a_typed_number_is_refused_and_cancel_closes_it() {
+        let mut stand = Stand::new(|_| true);
+        stand.gst.focus = Some(id_of("icons.gap"));
+        stand.pass(None);
+        stand.pass(Some(Ev::Text("7".to_string())));
+        assert_eq!(stand.error(), None, "nothing is written while the number is typed");
+        stand.click_ok();
+        assert_eq!(stand.error().as_deref(), Some("refused"));
+        assert!(!stand.shell.quit, "the window closed over a number that was not written");
+        stand.click(836.0, 674.0);
+        assert!(stand.shell.quit, "nothing is left to apply: Cancel closes the window without a question");
     }
 }
