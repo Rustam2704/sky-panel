@@ -273,21 +273,25 @@ fn a_worker_that_ends_or_babbles_in_the_middle_is_not_the_fault_of_the_file() {
 // a busy machine: the worker is there and is not given the processor
 #[test]
 fn a_worker_that_was_given_no_time_is_ended_and_says_nothing_of_the_file() {
-    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Waits::all(Duration::from_secs(2)));
+    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Waits { answer: Duration::from_secs(2), ..Waits::all(LONG) });
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
     let first = bench.started()[0];
     // SAFETY: signal 0 only asks whether the process is there.
     assert_eq!(unsafe { libc::kill(first, 0) }, -1, "ended and waited for");
+    // the two seconds were for the silence of the first
+    foreign::waits(Waits::all(LONG));
     assert_eq!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).expect("asked again, of the next worker").pixel(8, 8).unwrap().green(), 255);
     assert_eq!(bench.started().len(), 2);
 }
 
 #[test]
 fn a_worker_that_worked_all_the_time_and_is_late_makes_the_file_no_picture() {
-    let _bench = Bench::with("late-at-work", "if [ $n = 1 ]; then printf pictures >&0; while :; do :; done; fi", Waits::all(Duration::from_secs(4)));
+    // bound to time by what it shows: within these four seconds the machine has to give the worker a second and a half on a processor
+    let _bench = Bench::with("late-at-work", "if [ $n = 1 ]; then printf pictures >&0; while :; do :; done; fi", Waits { answer: Duration::from_secs(4), ..Waits::all(LONG) });
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
+    foreign::waits(Waits::all(LONG));
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "not tried again, though the next worker is a good one");
     let other = svg("<rect width='16' height='16' fill='#0000ff'/>");
     assert_eq!(ask(Kind::SvgStretch, (16, 16), other.as_bytes()).expect("another file").pixel(8, 8).unwrap().blue(), 255);
@@ -335,8 +339,9 @@ fn without_a_worker_that_works_pictures_are_drawn_here() {
         drawn_here();
     }
     // the last two are ended here, not waited for
-    for (name, what, wait) in [("ends", "exit 0", LONG), ("silent", "exec sleep 600", Duration::from_millis(300)), ("other", "printf 'no such!' >&0; exec sleep 600", LONG)] {
-        let bench = Bench::with(name, what, Waits::all(wait));
+    // only a wait shows that the silent one is silent; its second try is as far off as that of the others
+    for (name, what, word) in [("ends", "exit 0", LONG), ("silent", "exec sleep 600", Duration::from_millis(300)), ("other", "printf 'no such!' >&0; exec sleep 600", LONG)] {
+        let bench = Bench::with(name, what, Waits { word, ..Waits::all(LONG) });
         drawn_here();
         foreign::warm_up();
         let started = bench.started();
