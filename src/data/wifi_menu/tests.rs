@@ -1002,6 +1002,26 @@ fn airplane_mode_leaves_a_bluetooth_that_was_turned_off_by_hand_off() {
     assert!(matches!(sent[..], [NmAction::SetWireless(true)]), "the calls sent: {}", sent.len());
 }
 
+/// Two presses quickly one after the other: the calls of the second go out when the first has made all of its own, so the radios
+/// and Bluetooth end as the last press asked.
+#[test]
+fn two_airplane_presses_send_their_calls_in_the_order_of_the_presses() {
+    let fake = Arc::new(Fake { block_ok: true, ..Fake::blocked(NmData { bluetooth_powered: Some(true), ..fixture() }) });
+    let handle = Menu::new(&fake);
+    handle.set_menu(MenuState::Open);
+    wait_for(&handle, |s| s.airplane == Some(false));
+    handle.command(WifiCommand::SetAirplane(true));
+    wait_actions(&fake, 1);
+    handle.command(WifiCommand::SetAirplane(false));
+    wait_for(&handle, |s| s.switching == Some(Switching::Airplane(false)));
+    fake.release();
+    let actions = wait_actions(&fake, 5);
+    assert!(
+        matches!(actions[..], [NmAction::SetWireless(false), NmAction::SetWwan(false), NmAction::SetBluetooth(false), NmAction::SetWireless(true), NmAction::SetBluetooth(true)]),
+        "{actions:?}"
+    );
+}
+
 /// The failed signal carries the reason even though the next disconnected signal resets it.
 #[test]
 fn a_failed_activation_keeps_its_reason_on_the_row() {

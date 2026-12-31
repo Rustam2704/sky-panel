@@ -111,19 +111,22 @@ enum End {
 enum Job {
     /// The user's connect/disconnect (or what could not even be built); answered by `Message::Done`.
     Attempt { device: String, key: WifiRowKey, generation: u64, action: Result<NmAction, String> },
+    /// The calls of one press of a switch (the radio, airplane mode), in their order; answered by `Message::Switched`.
+    Switch { number: u64, switching: Switching, actions: Vec<NmAction> },
     /// An action the worker started by itself; answered by `Message::Ran`.
     Run(NmAction),
 }
 
 /// Calls to NetworkManager that change its state reach it in the order the worker issued them (a block of autoconnect sent before
-/// a manual connect must not land after it): one thread takes the jobs one by one. A long call holds only this queue, never the
-/// worker's loop. The thread ends with the worker.
+/// a manual connect must not land after it, nor the calls of an earlier press of a switch among those of a later one): one thread
+/// takes the jobs one by one. A long call holds only this queue, never the worker's loop. The thread ends with the worker.
 fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sender<Job> {
     let (jobs, queue) = mpsc::channel::<Job>();
     thread::spawn(move || {
         while let Ok(job) = queue.recv() {
             let message = match job {
                 Job::Attempt { device, key, generation, action } => Message::Done { device, key, generation, result: action.and_then(|action| bus.action(action)) },
+                Job::Switch { number, switching, actions } => Message::Switched(number, switching, run_all(bus.as_ref(), actions)),
                 Job::Run(action) => Message::Ran(action_name(&action), bus.action(action).map(|_| ())),
             };
             if tx.send(message).is_err() {
@@ -132,6 +135,19 @@ fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sende
         }
     });
     jobs
+}
+
+/// The calls of a switch: each one is made whatever the one before it was answered; the first failure is the switch's.
+fn run_all(bus: &dyn NmBus, actions: Vec<NmAction>) -> Result<(), String> {
+    let mut result = Ok(());
+    for action in actions {
+        if let Err(error) = bus.action(action)
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 /// The name of an action the worker starts by itself, for the journal: never its values.
@@ -719,21 +735,11 @@ impl Worker {
         self.switches
     }
 
-    /// Send switch-like actions in order on their own thread; the first failure is the menu's error line. The switch's number.
+    /// Send a switch's actions, after everything the worker has issued before; the first failure is the menu's error line. The
+    /// switch's number.
     fn switch(&mut self, switching: Switching, actions: Vec<NmAction>) -> u64 {
         let number = self.switched(switching);
-        let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
-        thread::spawn(move || {
-            let mut result = Ok(());
-            for action in actions {
-                if let Err(error) = bus.action(action)
-                    && result.is_ok()
-                {
-                    result = Err(error);
-                }
-            }
-            let _ = tx.send(Message::Switched(number, switching, result));
-        });
+        self.submit(Job::Switch { number, switching, actions });
         number
     }
 
@@ -742,7 +748,8 @@ impl Worker {
     }
 
     /// Hand a call to the executor. When the executor is gone (its thread died) nothing will ever answer: the worker, which owns
-    /// what the call would have answered, ends it here with an error the menu shows, and the user's command is no longer pending.
+    /// what the call would have answered, ends it here with an error the menu shows, and the user's command is no longer pending, nor
+    /// the switch in progress.
     fn submit(&mut self, job: Job) {
         let Err(mpsc::SendError(job)) = self.jobs.send(job) else { return };
         let error = "The call to NetworkManager could not be sent".to_string();
@@ -753,6 +760,12 @@ impl Worker {
                 self.pending_by_device.remove(&device);
                 self.attempts.remove(&device);
                 self.errors.insert(key, error);
+            }
+            Job::Switch { number, .. } => {
+                if self.switching.is_some_and(|(n, _)| n == number) {
+                    self.switching = None;
+                }
+                self.action_error = Some(error);
             }
             Job::Run(_) => self.action_error = Some(error),
         }
