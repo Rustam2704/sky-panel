@@ -464,12 +464,19 @@ fn a_failed_activate_is_reported_and_a_good_one_is_not() {
     rig.host.act(&app.keys[1], Action::Activate, 1, 1, Some(1), Some("t".into()));
     wait_calls(&app.item_calls[1], "good Activate", |c| c.contains(&"Activate 1 1".to_string()));
     assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())), "a successful Activate is not a failure");
+    // two refused ones of the same item, both sent before either failure is waited for: each failure bears the number of its own act
     rig.host.act(&app.keys[0], Action::Activate, 11, 12, Some(2), Some("t".into()));
-    let (key, x, y, click) = rig.wait("ActivateFailed", |e| match e {
-        HostEvent::ActivateFailed { key, x, y, click } => Some((key.clone(), *x, *y, *click)),
-        _ => None,
-    });
-    assert_eq!((key.as_str(), x, y, click), (app.keys[0].as_str(), 11, 12, 2), "the failure bears the number that went in with its act");
+    rig.host.act(&app.keys[0], Action::Activate, 21, 22, Some(3), Some("t".into()));
+    let failed = || {
+        rig.wait("ActivateFailed", |e| match e {
+            HostEvent::ActivateFailed { key, x, y, click } => Some((key.clone(), *x, *y, *click)),
+            _ => None,
+        })
+    };
+    let mut both = [failed(), failed()];
+    both.sort_by_key(|f| f.1);
+    let key = &app.keys[0];
+    assert_eq!(both, [(key.clone(), 11, 12, 2), (key.clone(), 21, 22, 3)], "each failure bears the number that went in with its act");
     // SecondaryActivate / ContextMenu are not watched: no failure event from them
     rig.host.act(&app.keys[0], Action::Secondary, 1, 1, None, None);
     assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
