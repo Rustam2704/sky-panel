@@ -37,7 +37,7 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
-use wayland_client::globals::registry_queue_init;
+use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
@@ -301,6 +301,8 @@ struct Popup {
     shown: Option<Shown>,
     buffer: Option<Buffer>,
     dirty: bool,
+    /// the last frame could not be sent (its journal line is written once, on the way in)
+    unsent: bool,
     exit: Option<i32>,
     /// the finger that is down: its id and its last place
     finger: Option<(i32, (f64, f64))>,
@@ -312,6 +314,79 @@ struct Popup {
 }
 
 impl Popup {
+    /// The client with its surface and nothing on it yet: the compositor answers the surface's first commit with its size.
+    fn new(globals: &GlobalList, qh: &QueueHandle<Popup>, ui: Ui, theme: &str, content: Box<dyn PopupContent>) -> Result<Popup, Box<dyn Error>> {
+        let compositor = CompositorState::bind(globals, qh)?;
+        let shm = Shm::bind(globals, qh)?;
+        let layer_shell = globals.bind::<ZwlrLayerShellV1, _, _>(qh, 1..=5, Bare)?;
+        let viewporter = globals.bind::<WpViewporter, _, _>(qh, 1..=1, Bare).ok();
+        let fractional_manager = globals.bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, Bare).ok();
+        let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(qh, 1..=1, Bare).ok();
+
+        let surface = compositor.create_surface(qh);
+        let fractional = match (viewporter, fractional_manager) {
+            (Some(v), Some(m)) => Some((v.get_viewport(&surface, qh, Bare), m.get_fractional_scale(&surface, qh, LayerData))),
+            _ => None,
+        };
+        let layer = layer_shell.get_layer_surface(&surface, None, Layer::Overlay, content.namespace(), qh, LayerData);
+        layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KEYBOARD_EXCLUSIVE);
+        surface.commit();
+
+        let pal = content.palette(theme);
+        let menu_pm = Pixmap::new(1, 1).ok_or("pixmap")?;
+        Ok(Popup {
+            registry: RegistryState::new(globals),
+            seat_state: SeatState::new(globals, qh),
+            output_state: OutputState::new(globals, qh),
+            pool: SlotPool::new(1 << 20, &shm).map_err(|e| format!("shm pool: {e}"))?,
+            shm,
+            cursor_shape,
+            cursors: Vec::new(),
+            surface,
+            layer,
+            fractional,
+            scale120: 120,
+            int_scale: 1,
+            out: (0, 0),
+            configured: false,
+            ui,
+            pal,
+            gst: GuiState::default(),
+            mods: Mods::default(),
+            gate: Gate::default(),
+            content,
+            anchor: None,
+            size: (0, 0),
+            menu_pm,
+            full_pm: None,
+            shown: None,
+            buffer: None,
+            dirty: false,
+            unsent: false,
+            exit: None,
+            finger: None,
+            acted: None,
+            chosen: false,
+            token: None,
+        })
+    }
+
+    /// The loop: the client's events, then the picture they left owed, until the popup ends with its code.
+    fn until_ended(&mut self, event_loop: &mut EventLoop<'static, Popup>) -> Result<i32, Box<dyn Error>> {
+        loop {
+            if let Some(code) = self.exit {
+                return Ok(code);
+            }
+            event_loop.dispatch(None, self)?;
+            if self.dirty {
+                self.paint()?;
+            }
+        }
+    }
+
     fn dpr(&self) -> f64 {
         if self.fractional.is_some() { f64::from(self.scale120) / 120.0 } else { f64::from(self.int_scale.max(1)) }
     }
@@ -406,11 +481,28 @@ impl Popup {
         }
     }
 
-    /// The surface's buffer: transparent, with the box's picture at its place. Committed only when something on it changed.
-    fn paint(&mut self) {
+    /// Sends the frame that is owed. One that could not be sent stays owed: the next event tries again. The error is for a surface that
+    /// has never had a frame: it is not on the screen, no input reaches it, and nobody could end the popup.
+    fn paint(&mut self) -> Result<(), String> {
         self.dirty = false;
+        let Err(why) = self.send() else {
+            self.unsent = false;
+            return Ok(());
+        };
+        self.dirty = true;
+        let first = self.shown.is_none();
+        if !self.unsent {
+            eprintln!("sky-panel: event=popup-frame-unsent popup={} first={first} error={why:?}", self.content.namespace());
+        }
+        self.unsent = true;
+        if first { Err(format!("the popup's first frame: {why}")) } else { Ok(()) }
+    }
+
+    /// The surface's buffer: transparent, with the box's picture at its place. Committed only when something on it changed; the
+    /// error is why the frame could not be sent.
+    fn send(&mut self) -> Result<(), String> {
         if !self.configured || self.exit.is_some() {
-            return;
+            return Ok(());
         }
         let dpr = self.dpr();
         let (bw, bh) = match &self.fractional {
@@ -427,7 +519,7 @@ impl Popup {
             self.menu_pm.fill(Color::TRANSPARENT);
             self.pass(None, true);
             if self.exit.is_some() {
-                return;
+                return Ok(());
             }
             let (ox, oy) = self.origin().unwrap_or_default();
             at = ((ox * dpr).round() as i32, (oy * dpr).round() as i32);
@@ -438,30 +530,29 @@ impl Popup {
             && *place == at
             && *bytes == picture
         {
-            return;
+            return Ok(());
         }
         let full = match self.full_pm.take() {
             Some(pm) if (pm.width(), pm.height()) == (bw, bh) => Some(pm),
             _ => Pixmap::new(bw, bh),
         };
-        let Some(mut full) = full else { return };
+        let mut full = full.ok_or_else(|| format!("no picture of {bw}x{bh} px"))?;
         full.fill(Color::TRANSPARENT);
         if self.anchor.is_some() {
             full.draw_pixmap(at.0, at.1, self.menu_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        let Some(buffer) = buffer_of(&mut self.pool, &full) else { return };
+        let buffer = buffer_of(&mut self.pool, &full).ok_or_else(|| format!("no shared buffer of {bw}x{bh} px"))?;
         match &self.fractional {
             Some((viewport, _)) => viewport.set_destination(self.out.0 as i32, self.out.1 as i32),
             None => self.surface.set_buffer_scale(self.int_scale.max(1)),
         }
-        if buffer.attach_to(&self.surface).is_err() {
-            return;
-        }
+        buffer.attach_to(&self.surface).map_err(|e| format!("the buffer of {bw}x{bh} px: {e}"))?;
         self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
         self.surface.commit();
         self.buffer = Some(buffer);
         self.full_pm = Some(full);
         self.shown = Some(((bw, bh), at, picture));
+        Ok(())
     }
 
     /// The surface and its objects go, and the compositor has seen it before this returns.
@@ -482,7 +573,7 @@ impl Popup {
 
 /// Runs a popup: the content made by `make` (given the loop's [`Waker`]) is shown at the pointer until it is done or dismissed.
 /// Returns the content's code after the surface is gone; an error when there is no Wayland display, no layer shell, no font or
-/// no theme.
+/// no theme, and when the first frame gets no picture or buffer (the surface would never come on the screen).
 pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i32, Box<dyn Error>> {
     run(make, false).map(|(code, _)| code)
 }
@@ -515,70 +606,16 @@ fn run(make: impl FnOnce(Waker) -> Box<dyn PopupContent>, activating: bool) -> R
     let waker: Waker = Arc::new(move || ping.ping());
     let content = make(waker);
 
-    let compositor = CompositorState::bind(&globals, &qh)?;
-    let shm = Shm::bind(&globals, &qh)?;
-    let layer_shell = globals.bind::<ZwlrLayerShellV1, _, _>(&qh, 1..=5, Bare)?;
-    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Bare).ok();
-    let fractional_manager = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Bare).ok();
-    let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, Bare).ok();
     let activation = if activating { globals.bind::<XdgActivationV1, _, _>(&qh, 1..=1, Bare).ok() } else { None };
-
-    let surface = compositor.create_surface(&qh);
-    let fractional = match (viewporter, fractional_manager) {
-        (Some(v), Some(m)) => Some((v.get_viewport(&surface, &qh, Bare), m.get_fractional_scale(&surface, &qh, LayerData))),
-        _ => None,
-    };
-    let layer = layer_shell.get_layer_surface(&surface, None, Layer::Overlay, content.namespace(), &qh, LayerData);
-    layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer.set_size(0, 0);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KEYBOARD_EXCLUSIVE);
-    surface.commit();
-
-    let pal = content.palette(&theme);
-    let menu_pm = Pixmap::new(1, 1).ok_or("pixmap")?;
-    let mut p = Popup {
-        registry: RegistryState::new(&globals),
-        seat_state: SeatState::new(&globals, &qh),
-        output_state: OutputState::new(&globals, &qh),
-        pool: SlotPool::new(1 << 20, &shm).map_err(|e| format!("shm pool: {e}"))?,
-        shm,
-        cursor_shape,
-        cursors: Vec::new(),
-        surface,
-        layer,
-        fractional,
-        scale120: 120,
-        int_scale: 1,
-        out: (0, 0),
-        configured: false,
-        ui,
-        pal,
-        gst: GuiState::default(),
-        mods: Mods::default(),
-        gate: Gate::default(),
-        content,
-        anchor: None,
-        size: (0, 0),
-        menu_pm,
-        full_pm: None,
-        shown: None,
-        buffer: None,
-        dirty: false,
-        exit: None,
-        finger: None,
-        acted: None,
-        chosen: false,
-        token: None,
-    };
+    let mut p = Popup::new(&globals, &qh, ui, &theme, content)?;
     WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle()).map_err(|e| e.to_string())?;
-    while p.exit.is_none() {
-        event_loop.dispatch(None, &mut p)?;
-        if p.dirty {
-            p.paint();
+    let code = match p.until_ended(&mut event_loop) {
+        Ok(code) => code,
+        Err(e) => {
+            p.destroy(&conn);
+            return Err(e);
         }
-    }
-    let code = p.exit.unwrap_or_default();
+    };
     if let (Some(activation), true, Some((serial, seat))) = (&activation, p.chosen, &p.acted) {
         let token = activation.get_activation_token(&qh, TokenData);
         token.set_serial(*serial, seat);
@@ -750,10 +787,127 @@ smithay_client_toolkit::delegate_dispatch2!(Popup);
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
     use super::*;
 
     const MENU: Rect = Rect { x: 100.0, y: 80.0, w: 213.0, h: 133.0 };
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
+
+    /// The compositor's end of the client's socket. What it says lies in the socket before the client looks: nothing is waited for.
+    struct Far(UnixStream);
+
+    impl Far {
+        fn say(&self, object: u32, opcode: u16, args: &[u32]) {
+            let head = [object, ((8 + 4 * args.len() as u32) << 16) | u32::from(opcode)];
+            let bytes: Vec<u8> = head.iter().chain(args).flat_map(|w| w.to_ne_bytes()).collect();
+            (&self.0).write_all(&bytes).expect("the client's socket");
+        }
+
+        /// `wl_registry.global`; the registry is the first object a client makes
+        fn global(&self, name: u32, interface: &str, version: u32) {
+            let mut text = interface.as_bytes().to_vec();
+            text.push(0);
+            let len = text.len() as u32;
+            text.resize(text.len().next_multiple_of(4), 0);
+            let words = text.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c));
+            let args: Vec<u32> = [name, len].into_iter().chain(words).chain([version]).collect();
+            self.say(2, 0, &args);
+        }
+
+        /// `zwlr_layer_surface_v1.configure`
+        fn configure(&self, p: &Popup, width: u32, height: u32) {
+            self.say(p.layer.id().protocol_id(), 0, &[1, width, height]);
+        }
+    }
+
+    /// A content of a fixed size that ends only when it is dismissed.
+    struct Listener;
+
+    impl PopupContent for Listener {
+        fn size(&mut self, _: &mut Gui) -> (u32, u32) {
+            (40, 20)
+        }
+        fn frame(&mut self, _: &mut Gui, _: Rect) {}
+        fn done(&self) -> Option<i32> {
+            None
+        }
+        fn dismissed(&mut self) -> i32 {
+            1
+        }
+    }
+
+    /// The client on a socket whose other end is the test.
+    struct Bench {
+        far: Far,
+        events: EventLoop<'static, Popup>,
+        p: Popup,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let (near, far) = UnixStream::pair().expect("a socket pair");
+            let far = Far(far);
+            for (name, (interface, version)) in (1..).zip([("wl_compositor", 4), ("wl_shm", 1), ("zwlr_layer_shell_v1", 4)]) {
+                far.global(name, interface, version);
+            }
+            // `wl_callback.done` of the round trip that follows the registry
+            far.say(3, 0, &[0]);
+            let conn = Connection::from_socket(near).expect("a connection");
+            let (globals, queue) = registry_queue_init::<Popup>(&conn).expect("the globals");
+            let env = |k: &str| std::env::var(k).ok();
+            let session = crate::data::sessionconfig::SessionConfig::read(&env);
+            let ui = Ui::load(&env, crate::theme::BUILT_IN, &session).expect("a font");
+            let p = Popup::new(&globals, &queue.handle(), ui, crate::theme::BUILT_IN, Box::new(Listener)).expect("a popup");
+            let events = EventLoop::try_new().expect("a loop");
+            WaylandSource::new(conn, queue).insert(events.handle()).expect("the source");
+            Bench { far, events, p }
+        }
+
+        /// The client reads what was said to it.
+        fn read(&mut self) {
+            self.events.dispatch(Some(Duration::ZERO), &mut self.p).expect("the client reads");
+        }
+    }
+
+    /// Wider than any picture can be: the frame gets none, and no memory is asked for.
+    const TOO_WIDE: u32 = 1 << 30;
+
+    #[test]
+    fn a_first_frame_that_gets_no_picture_ends_the_popup_with_an_error() {
+        let mut b = Bench::new();
+        b.far.configure(&b.p, TOO_WIDE, 1);
+        // a loop that goes back to sleep over the lost frame is ended by this, so that the test fails and does not hang
+        let (ping, asleep) = calloop::ping::make_ping().expect("a ping");
+        b.events.handle().insert_source(asleep, |_, _, p: &mut Popup| p.exit = Some(-1)).expect("the ping's source");
+        b.events.handle().insert_idle(move |_| ping.ping());
+        let ended = b.p.until_ended(&mut b.events);
+        assert!(ended.is_err(), "a surface that is not on the screen was left to itself: {ended:?}");
+    }
+
+    #[test]
+    fn a_later_frame_that_gets_no_picture_stays_owed_until_one_is_sent() {
+        let mut b = Bench::new();
+        b.far.configure(&b.p, 64, 32);
+        b.read();
+        assert_eq!(b.p.paint(), Ok(()));
+        assert_eq!(b.p.shown.as_ref().map(|s| s.0), Some((64, 32)));
+        assert!(!b.p.dirty && !b.p.unsent);
+        for _ in 0..2 {
+            b.far.configure(&b.p, TOO_WIDE, 1);
+            b.read();
+            assert_eq!(b.p.paint(), Ok(()), "the popup is on the screen and can be dismissed: it goes on");
+            assert!(b.p.dirty && b.p.unsent, "the picture is owed");
+            assert_eq!(b.p.shown.as_ref().map(|s| s.0), Some((64, 32)));
+        }
+        b.far.configure(&b.p, 64, 40);
+        b.read();
+        assert_eq!(b.p.paint(), Ok(()));
+        assert_eq!(b.p.shown.as_ref().map(|s| s.0), Some((64, 40)));
+        assert!(!b.p.dirty && !b.p.unsent, "nothing is owed any more");
+    }
 
     #[test]
     fn the_first_position_places_the_box_then_motion_reaches_it() {
