@@ -1695,22 +1695,16 @@ fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
 #[test]
 fn reaching_ip_config_cancels_the_deadline() {
     let fake = Arc::new(Fake::new(fixture()));
-    let deadline = Duration::from_millis(600);
-    let handle = Menu::with_timeout(&fake, deadline);
-    handle.set_menu(MenuState::Open);
-    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
-    handle.command(WifiCommand::Activate { key });
-    wait_actions(&fake, 1);
-    calls_ended(&handle, 0);
+    let (mut worker, _messages, _latest) = beta_by_hand(&fake);
     let mut going = fixture();
     going.devices[0].state = 70;
     going.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
-    fake.state(going.clone(), 40, 30, 0);
-    fake.state(going, 70, 60, 0);
-    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
-    std::thread::sleep(deadline + deadline / 2);
-    settled(&fake, &handle);
-    assert_eq!(fake.actions().len(), 1, "{:?}", fake.actions());
+    state_by_hand(&mut worker, &fake, going.clone(), 40, 30);
+    state_by_hand(&mut worker, &fake, going, 70, 60);
+    // no clock orders this: ip-config is handled by now, and only then does the worker look at the deadline, which has passed
+    worker.expire_attempts();
+    let sent = calls_so_far(&mut worker, &fake);
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }
 
 /// A key being typed does not stop the states or the rows from following NetworkManager.
@@ -2299,18 +2293,25 @@ fn another_network_that_succeeds_does_not_replace_the_one_a_key_was_tried_for() 
 /// Disconnecting a network that is still connecting is the end of it: no "timed out" comes later and nothing more is sent.
 #[test]
 fn a_disconnect_while_connecting_is_not_a_failure_later() {
+    use worker::Message;
     let fake = Arc::new(Fake::new(sae_beta()));
-    let deadline = Duration::from_millis(500);
-    let handle = start_beta(&fake, deadline);
-    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
-    handle.command(WifiCommand::Deactivate { key });
-    wait_actions(&fake, 2);
-    calls_ended(&handle, 0);
-    idle_beta(&fake, sae_beta());
-    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
-    std::thread::sleep(deadline + deadline / 2);
-    assert_quiet(&fake, &handle, 2);
-    let s = wait_for(&handle, |s| s.rows.len() == 3);
+    let (mut worker, messages, latest) = beta_by_hand(&fake);
+    state_by_hand(&mut worker, &fake, beta_going(40), 40, 30);
+    let key = build_rows(&sae_beta(), "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
+    worker.handle(Message::Command(WifiCommand::Deactivate { key }));
+    worker.handle(next_done(&messages));
+    // no clock orders this: the deadline has passed, and the worker looks at it when the test says so: after "Disconnect" and before
+    // NetworkManager's word of the idle device (the click alone ends the attempt), and again after that word
+    worker.expire_attempts();
+    let mut idle = sae_beta();
+    idle.devices[0].state = 30;
+    state_by_hand(&mut worker, &fake, idle, 30, 50);
+    worker.expire_attempts();
+    let sent = calls_so_far(&mut worker, &fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    worker.publish();
+    let s = latest.lock().unwrap();
+    assert_eq!(s.rows.len(), 3, "{:?}", s.rows);
     assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
 }
 
@@ -2432,6 +2433,29 @@ fn a_disconnect_of_a_network_that_waits_for_the_device_ends_its_own_activation()
     assert!(matches!(&sent[..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
 }
 
+/// Beta asked for from the menu of a worker the test drives by hand, its connect call answered. The deadline has come as soon as the
+/// command is given, and the worker looks at it only when the test calls `expire_attempts`.
+fn beta_by_hand(fake: &Arc<Fake>) -> (worker::Worker, mpsc::Receiver<worker::Message>, Arc<Mutex<WifiSnapshot>>) {
+    use worker::{Message, Worker};
+    let (tx, messages) = mpsc::channel();
+    let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
+    let mut worker = Worker::new(fake.clone(), tx, latest.clone(), Box::new(|| {}), Duration::ZERO);
+    worker.handle(Message::Menu(MenuState::Open));
+    worker.read();
+    let data = fake.data.lock().unwrap().clone();
+    let key = build_rows(&data, "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
+    worker.handle(Message::Command(WifiCommand::Activate { key }));
+    worker.handle(next_done(&messages));
+    (worker, messages, latest)
+}
+
+/// What NetworkManager says now and the device signal that comes with it, handled by a worker driven by hand, and the read after it.
+fn state_by_hand(worker: &mut worker::Worker, fake: &Fake, data: NmData, new: u32, old: u32) {
+    *fake.data.lock().unwrap() = data;
+    worker.handle(worker::Message::Event(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason: 0 }));
+    worker.read();
+}
+
 /// Beta's connect call was answered, the device was never seen on it, and its deadline has come with NetworkManager saying `data`, or
 /// failing with `error`: the calls that followed the connect and the picture the menu gets.
 fn at_the_deadline(data: NmData, error: Option<&str>) -> (Vec<NmAction>, WifiSnapshot) {
@@ -2507,13 +2531,13 @@ fn a_refused_disconnect_leaves_the_attempt_in_progress_alone() {
 #[test]
 fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {
     let fake = Arc::new(Fake::new(sae_beta()));
-    let deadline = Duration::from_millis(500);
-    let handle = start_beta(&fake, deadline);
-    handle.command(WifiCommand::SetWireless(false));
-    wait_actions(&fake, 2);
-    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
-    std::thread::sleep(deadline + deadline / 2);
-    assert_quiet(&fake, &handle, 2);
+    let (mut worker, _messages, _latest) = beta_by_hand(&fake);
+    state_by_hand(&mut worker, &fake, beta_going(40), 40, 30);
+    worker.handle(worker::Message::Command(WifiCommand::SetWireless(false)));
+    // no clock orders this: the radio's command is handled by now, and only then does the worker look at the deadline, which has passed
+    worker.expire_attempts();
+    let sent = calls_so_far(&mut worker, &fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
 }
 
 /// The executor's thread is gone: the command is not left "connecting" and the menu says why.
