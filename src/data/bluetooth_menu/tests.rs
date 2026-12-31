@@ -167,12 +167,19 @@ fn ended_bluetooth_subscriber_restarts_then_retries_after_reopen() {
     fake.fail_next_subscription.store(true, Ordering::SeqCst);
     fake.end_subscription();
     wait_for(&handle, |snapshot| !snapshot.available);
+    // the opening reads by itself too: again a device stored with no signal first, then one that only the signal brings
+    let mut reopened = fixture();
+    reopened.devices.push(device("Reopened", true, false));
+    *fake.data.lock().unwrap() = reopened;
     handle.set_visible(false);
     handle.set_visible(true);
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Reopened"));
     fake.wait_subscriptions(4);
     assert_eq!(fake.subscriptions(), 4);
-    fake.change(fixture());
-    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    let mut heard = fixture();
+    heard.devices.push(device("Heard again", true, false));
+    fake.change(heard);
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Heard again"));
 }
 
 /// A subscription's signals come to the worker through a forwarding thread and its end comes straight, so its last signal may be handled
