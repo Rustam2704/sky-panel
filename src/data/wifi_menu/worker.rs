@@ -113,6 +113,9 @@ enum Job {
     Attempt { device: String, key: WifiRowKey, generation: u64, action: Result<NmAction, String> },
     /// The calls of one press of a switch (the radio, airplane mode), in their order; answered by `Message::Switched`.
     Switch { number: u64, switching: Switching, actions: Vec<NmAction> },
+    /// A press of the hotspot's switch. What it takes is decided when its turn comes ([`switch_hotspot`]); answered by
+    /// `Message::Switched`.
+    Hotspot { number: u64, wanted: bool },
     /// An action the worker started by itself; answered by `Message::Ran`.
     Run(NmAction),
 }
@@ -127,6 +130,7 @@ fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sende
             let message = match job {
                 Job::Attempt { device, key, generation, action } => Message::Done { device, key, generation, result: action.and_then(|action| bus.action(action)) },
                 Job::Switch { number, switching, actions } => Message::Switched(number, switching, run_all(bus.as_ref(), actions)),
+                Job::Hotspot { number, wanted } => Message::Switched(number, Switching::Hotspot(wanted), switch_hotspot(bus.as_ref(), wanted)),
                 Job::Run(action) => Message::Ran(action_name(&action), bus.action(action).map(|_| ())),
             };
             if tx.send(message).is_err() {
@@ -148,6 +152,13 @@ fn run_all(bus: &dyn NmBus, actions: Vec<NmAction>) -> Result<(), String> {
         }
     }
     result
+}
+
+/// Bring the hotspot to `wanted` from what NetworkManager says now, when every call issued before this one is answered: the start of
+/// an earlier press is listed by then, and its stop is seen as ending. The worker's last read may be older than both.
+fn switch_hotspot(bus: &dyn NmBus, wanted: bool) -> Result<(), String> {
+    let raw = bus.read()?;
+    hotspot::run(bus, hotspot::plan(&raw, wanted, hotspot::new_password)?)
 }
 
 /// The name of an action the worker starts by itself, for the journal: never its values.
@@ -647,21 +658,10 @@ impl Worker {
                 }
             }
             WifiCommand::ShowSavedKey(key) => self.key_shown = key,
-            WifiCommand::SetHotspot(wanted) => match hotspot::plan(&self.raw, wanted, hotspot::new_password) {
-                Ok(steps) => {
-                    let switching = Switching::Hotspot(wanted);
-                    let number = self.switched(switching);
-                    let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
-                    thread::spawn(move || {
-                        let _ = tx.send(Message::Switched(number, switching, hotspot::run(bus.as_ref(), steps)));
-                    });
-                }
-                Err(error) => {
-                    log::error("wifi-menu", &[("state", "switch-failed"), ("switch", "hotspot"), ("on", &wanted.to_string()), ("error", &error)]);
-                    self.action_error = Some(error);
-                    self.changed = true;
-                }
-            },
+            WifiCommand::SetHotspot(wanted) => {
+                let number = self.switched(Switching::Hotspot(wanted));
+                self.submit(Job::Hotspot { number, wanted });
+            }
             WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
                 let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else {
@@ -761,7 +761,7 @@ impl Worker {
                 self.attempts.remove(&device);
                 self.errors.insert(key, error);
             }
-            Job::Switch { number, .. } => {
+            Job::Switch { number, .. } | Job::Hotspot { number, .. } => {
                 if self.switching.is_some_and(|(n, _)| n == number) {
                     self.switching = None;
                 }

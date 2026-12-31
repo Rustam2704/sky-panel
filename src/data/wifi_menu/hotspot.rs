@@ -106,13 +106,18 @@ fn version_at_least(version: &str, wanted: (u32, u32)) -> bool {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= wanted
 }
 
-/// `nm_hotspot_snapshot`: the running hotspot — the active connection Plasma's file names, or one of the hotspot's name on a
-/// profile in access-point mode.
+/// `nm_hotspot_snapshot`: the hotspot the menu shows, the first of [`connections`].
 pub fn active(raw: &NmData) -> Option<&NmActive> {
+    connections(raw).next()
+}
+
+/// The hotspot's active connections — the one Plasma's file names, or one of the hotspot's name on a profile in access-point
+/// mode. One that is ending is listed for a while beside the one started after it.
+fn connections(raw: &NmData) -> impl Iterator<Item = &NmActive> {
     let config = &raw.hotspot_config;
     // the path in the file outlives its connection, and NetworkManager gives the same path out again after its own restart: only a
     // Wi-Fi connection in access-point mode is a hotspot, whichever way it is found
-    raw.actives.iter().find(|a| {
+    raw.actives.iter().filter(move |a| {
         (a.id == config.name || (!config.connection_path.is_empty() && a.path == config.connection_path))
             && a.kind == "802-11-wireless"
             && raw.profiles.iter().any(|p| p.path == a.connection_path && p.mode == "ap")
@@ -125,11 +130,16 @@ pub fn device(raw: &NmData) -> Option<&NmDevice> {
     capable().find(|d| d.state == 30).or_else(|| capable().next())
 }
 
+/// This NetworkManager has a device a hotspot can be made on.
+fn supported(raw: &NmData) -> bool {
+    version_at_least(&raw.version, (1, 16)) && raw.devices.iter().any(can_ap)
+}
+
 /// `hotspot_row` + `show_hotspot`: the line of the menu; `None` hides it (no AP-capable Wi-Fi device and nothing running).
 pub fn row(raw: &NmData) -> Option<HotspotRow> {
     let running = active(raw).is_some();
     let capable: Vec<&NmDevice> = raw.devices.iter().filter(|d| can_ap(d)).collect();
-    let visible = version_at_least(&raw.version, (1, 16)) && !capable.is_empty();
+    let visible = supported(raw);
     if !(visible || running) {
         return None;
     }
@@ -182,9 +192,11 @@ impl std::fmt::Debug for Step {
     }
 }
 
-/// `nm_hotspot_set`: the steps for `wanted`, from the picture read last. `Ok(vec![])`: already so.
+/// `nm_hotspot_set`: the steps for `wanted`, from a picture that is not older than the switches before this one. `Ok(vec![])`:
+/// already so.
 pub fn plan(raw: &NmData, wanted: bool, fresh_password: impl FnOnce() -> Result<String, String>) -> Result<Vec<Step>, String> {
-    let running = active(raw);
+    // NM_ACTIVE_CONNECTION_STATE_DEACTIVATING (3), DEACTIVATED (4): NetworkManager still lists it, but it is on its way out
+    let running = connections(raw).find(|a| !matches!(a.state, 3 | 4));
     if !wanted {
         return Ok(running.map(|a| vec![Step::Stop(a.path.clone())]).unwrap_or_default());
     }
@@ -192,7 +204,7 @@ pub fn plan(raw: &NmData, wanted: bool, fresh_password: impl FnOnce() -> Result<
         return Ok(Vec::new());
     }
     let unusable = || "This Wi-Fi device cannot create a hotspot now".to_string();
-    let device = device(raw).filter(|_| row(raw).is_some_and(|r| r.sensitive)).ok_or_else(unusable)?;
+    let device = device(raw).filter(|_| supported(raw) && raw.wireless_enabled).ok_or_else(unusable)?;
     let config = &raw.hotspot_config;
     let mut steps = Vec::new();
     let password = if config.password.is_empty() {

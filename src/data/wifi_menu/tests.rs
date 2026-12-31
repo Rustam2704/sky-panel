@@ -876,6 +876,112 @@ fn hotspot_switch_uses_plasmas_lifecycle() {
     assert!(hotspot::plan(&fixture(), true, || Ok("x".into())).is_err(), "no AP-capable device");
 }
 
+/// The hotspot of `hotspot_fixture` as NetworkManager lists it once it was started: its profile and its active connection.
+fn with_hotspot(path: &str, state: u32) -> NmData {
+    let mut raw = hotspot_fixture();
+    raw.profiles.push(NmProfile { path: "/C/hot".into(), uuid: "h".into(), id: "spectre-hotspot".into(), mode: "ap".into(), ..NmProfile::default() });
+    raw.actives.push(NmActive { path: path.into(), connection_path: "/C/hot".into(), device_path: "/D/1".into(), state, id: "spectre-hotspot".into(), kind: "802-11-wireless".into(), ..NmActive::default() });
+    raw
+}
+
+fn hotspot_starts(actions: &[NmAction]) -> usize {
+    actions.iter().filter(|a| matches!(a, NmAction::Activate { .. } | NmAction::AddAndActivateVolatile { .. })).count()
+}
+
+/// The open menu over `data`, with the hotspot switched to `first` and the first call of that press held.
+fn hotspot_press_held(data: NmData, first: bool) -> (Arc<Fake>, Menu) {
+    let fake = Arc::new(Fake { block_ok: true, ..Fake::blocked(data) });
+    let handle = Menu::new(&fake);
+    handle.set_menu(MenuState::Open);
+    wait_for(&handle, |s| s.hotspot.as_ref().is_some_and(|h| h.active != first));
+    handle.command(WifiCommand::SetHotspot(first));
+    wait_actions(&fake, 1);
+    // published after the read of the same turn: from here on the model reads again only when something is answered or signalled
+    wait_for(&handle, |s| s.switching == Some(Switching::Hotspot(first)));
+    (fake, handle)
+}
+
+/// "Off" pressed while the start is on its way: the hotspot that comes up is stopped, although no read of the model's has seen it.
+#[test]
+fn a_hotspot_switched_off_while_it_starts_is_stopped() {
+    let (fake, handle) = hotspot_press_held(hotspot_fixture(), true);
+    handle.command(WifiCommand::SetHotspot(false));
+    wait_for(&handle, |s| s.switching != Some(Switching::Hotspot(true)));
+    // NetworkManager lists the connection by the time it answers the start; it sends no signal here
+    *fake.data.lock().unwrap() = with_hotspot("/A/new", 0);
+    fake.release();
+    let actions = wait_actions(&fake, 3);
+    assert!(matches!(&actions[2], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
+}
+
+/// "On" pressed while the stop is on its way: the hotspot is started again, although its old connection is still listed.
+#[test]
+fn a_hotspot_switched_on_while_it_stops_is_started_again() {
+    let (fake, handle) = hotspot_press_held(with_hotspot("/A/hot", 2), false);
+    handle.command(WifiCommand::SetHotspot(true));
+    wait_for(&handle, |s| s.switching != Some(Switching::Hotspot(false)));
+    *fake.data.lock().unwrap() = with_hotspot("/A/hot", 3);
+    fake.release();
+    let actions = wait_actions(&fake, 3);
+    assert!(matches!(&actions[0], NmAction::Deactivate { active } if active == "/A/hot"), "{actions:?}");
+    assert!(matches!(&actions[2], NmAction::Activate { connection, device, .. } if connection == "/C/hot" && device == "/D/1"), "{actions:?}");
+}
+
+/// "On" pressed twice: the second press finds the hotspot of the first and starts no other.
+#[test]
+fn a_hotspot_switched_on_twice_is_started_once() {
+    let (fake, handle) = hotspot_press_held(hotspot_fixture(), true);
+    handle.command(WifiCommand::SetHotspot(true));
+    *fake.data.lock().unwrap() = with_hotspot("/A/new", 0);
+    // the second press is in the model's queue before the answer of the first can be: only its own answer ends the switch
+    fake.release();
+    wait_for(&handle, |s| s.switching.is_none());
+    let actions = fake.actions();
+    assert_eq!(hotspot_starts(&actions), 1, "{actions:?}");
+}
+
+/// A connection that is ending (deactivating, deactivated) is still listed for a while and is not a running hotspot: it is not
+/// stopped again, it does not hide the one started after it, and with the radio off it does not make a new one possible.
+#[test]
+fn a_hotspot_connection_that_is_ending_does_not_count_as_running() {
+    let password = || Err("unused".to_string());
+    for state in [3, 4] {
+        let mut raw = with_hotspot("/A/old", state);
+        assert!(hotspot::plan(&raw, false, password).unwrap().is_empty());
+        assert!(matches!(&hotspot::plan(&raw, true, password).unwrap()[..], [hotspot::Step::Start(_)]));
+        assert!(hotspot::active(&raw).is_some(), "the menu shows it until it is gone");
+        raw.actives.push(NmActive { path: "/A/new".into(), state: 1, ..raw.actives[0].clone() });
+        assert!(hotspot::plan(&raw, true, password).unwrap().is_empty());
+        assert!(matches!(&hotspot::plan(&raw, false, password).unwrap()[..], [hotspot::Step::Stop(p)] if p == "/A/new"));
+        raw.actives.pop();
+        raw.wireless_enabled = false;
+        assert!(hotspot::plan(&raw, true, password).is_err());
+    }
+}
+
+/// A hotspot that cannot be started, or NetworkManager that cannot be read for it, is the switch's failure: the error line, which
+/// a later good read does not take away; nothing is sent.
+#[test]
+fn a_hotspot_switch_that_cannot_be_planned_ends_with_its_error() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = Menu::new(&fake);
+    handle.set_menu(MenuState::Open);
+    wait_for(&handle, |s| s.rows.len() == 3);
+    handle.command(WifiCommand::SetHotspot(true));
+    let s = wait_for(&handle, |s| s.error.is_some());
+    assert_eq!((s.error.as_deref(), s.switching), (Some("This Wi-Fi device cannot create a hotspot now"), None));
+    *fake.read_error.lock().unwrap() = Some("read failed".into());
+    handle.command(WifiCommand::SetHotspot(true));
+    wait_for(&handle, |s| s.error.as_deref() == Some("read failed") && s.switching.is_none());
+    *fake.read_error.lock().unwrap() = None;
+    let mut raw = hotspot_fixture();
+    raw.devices[0].aps.pop();
+    fake.change(raw);
+    let s = wait_for(&handle, |s| s.rows.len() == 2);
+    assert_eq!(s.error.as_deref(), Some("read failed"));
+    assert!(fake.actions().is_empty());
+}
+
 /// `build_airplane_commands` / `parse_airplane_state`: on = every radio and Bluetooth off; off = Wi-Fi on and Bluetooth back
 /// only if it was on; the state is "Wi-Fi off and Bluetooth off".
 #[test]
