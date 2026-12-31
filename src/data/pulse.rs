@@ -307,7 +307,7 @@ pub type KeyOutcome = Box<dyn FnOnce(Option<Pressed>) + Send>;
 /// * asked, and the connection ended first ([`Conn::asked`] is dropped with the connection);
 /// * still in the queue when the worker ends (the queue is dropped with its receiver);
 /// * sent to a worker that is gone (the message comes back in the error and is dropped in [`MuteControl::press`]);
-/// * the link is off ([`MuteLink::while_on`] drops the closure that owns the reply).
+/// * the worker does not answer for mute or has no connection ([`MuteLink::while_on`] drops the closure that owns the reply).
 struct KeyReply(Option<KeyOutcome>);
 
 impl KeyReply {
@@ -636,29 +636,38 @@ impl Drop for Handle {
 #[derive(Clone)]
 pub struct MuteControl { tx: Sender<Msg>, connected: Arc<MuteLink> }
 
-/// Who gets told when the worker answers for mute (it owns the mute state AND is connected to the sound server) or stops doing so.
+/// Who gets told when the worker begins to answer for mute (it owns the mute state and has had its first connection to the sound
+/// server) and when it stops doing so (it ends). A lost connection is not told: the worker finds the server again by itself.
 pub type MuteHook = Box<dyn Fn(bool) + Send>;
 
-/// The one fact "the worker answers for mute right now", owned here, by the worker; the shortcut owner (`dbus::kglobalaccel`)
-/// takes plasma-pa's keys while it is true and gives them back when it ends. A change reaches the hook while the lock is held, so
-/// the hook sees every change in order and a late subscriber is told the current value first.
+/// Two facts about the worker, owned here, by the worker. «It answers for mute» is what the hook is told: the shortcut owner
+/// (`dbus::kglobalaccel`) takes plasma-pa's keys while it is true and gives them back when it ends. «There is a connection this
+/// instant» is told to nobody and only lets a press through. Both change under one lock, and the hook runs while it is held: it
+/// sees every change in order, a late subscriber is told the current value first, and a press cannot straddle a change.
 #[derive(Default)]
-pub struct MuteLink { on: AtomicBool, hook: Mutex<Option<MuteHook>> }
+pub struct MuteLink(Mutex<LinkState>);
+
+#[derive(Default)]
+struct LinkState { on: bool, live: bool, hook: Option<MuteHook> }
+
 impl MuteLink {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    /// The worker answers for mute, or does no more.
     fn set(&self, on: bool) {
-        let hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.on.swap(on, Ordering::SeqCst) != on && let Some(hook) = hook.as_ref() { hook(on); }
+        let mut link = self.lock();
+        if std::mem::replace(&mut link.on, on) != on && let Some(hook) = link.hook.as_ref() { hook(on); }
     }
-    fn is_on(&self) -> bool { self.on.load(Ordering::SeqCst) }
-    /// `ask` only while the worker answers for mute; it cannot stop doing so in the middle.
+    /// There is a connection to the sound server, or there is none.
+    fn set_live(&self, live: bool) { self.lock().live = live; }
+    /// `ask` only while the worker answers for mute over a connection; neither can end in the middle.
     fn while_on<T>(&self, ask: impl FnOnce() -> T) -> Option<T> {
-        let _hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.is_on().then(ask)
+        let link = self.lock();
+        (link.on && link.live).then(ask)
     }
     fn subscribe(&self, hook: MuteHook) {
-        let mut slot = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        hook(self.is_on());
-        *slot = Some(hook);
+        let mut link = self.lock();
+        hook(link.on);
+        link.hook = Some(hook);
     }
 }
 impl MuteControl {
@@ -732,7 +741,8 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
             Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop, connected, &mut machine, &env, owned) {
                 Outcome::Stop => break,
                 Outcome::Lost => {
-                    connected.set(false);
+                    // before the queue is emptied: a press either saw the connection and is in the queue, or saw that it is gone
+                    connected.set_live(false);
                     // what was asked of the lost connection gets no answer from the next one: nobody waits for the server to come back
                     // (a stop is in `stop` too)
                     while rx.try_recv().is_ok() {}
@@ -765,6 +775,7 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
             }
         }
     }
+    connected.set_live(false);
     connected.set(false);
     if owned && let Err(e) = mute::give_back(&machine, &env) { log::warn("mute-give-back", &[("error", &e)]); }
 }
@@ -774,6 +785,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
     conn.subscribe();
     if owned { machine.fresh_connection(); conn.mute_list(); }
     connected.set(owned);
+    connected.set_live(true);
     // a new connection is a new device set for whoever listed the old one
     *devices += 1;
     let mut sched = Scheduler::default();

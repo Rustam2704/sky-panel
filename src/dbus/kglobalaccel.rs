@@ -474,7 +474,8 @@ fn register_binding(svc: &impl Service, b: &Binding) -> zbus::Result<()> {
 }
 
 /// Whether the panel answers for the mute keys, and whether this process holds them. `wanted` is set by the mute worker (the one
-/// who knows it owns the mute state and is connected to the sound server); `holding` is the lock of every change of the keys.
+/// who knows it owns the mute state): from its first connection to the sound server to its end, whatever happens to the
+/// connection in between. `holding` is the lock of every change of the keys.
 pub struct Duty {
     wanted: AtomicBool,
     closed: AtomicBool,
@@ -559,7 +560,8 @@ pub fn spawn_with(connect: fn() -> zbus::Result<Connection>, emit: Emit) -> std:
 fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, connect_short: fn() -> zbus::Result<Connection>, emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
     let duty = Arc::new(Duty::new());
     // The mute worker is the owner of "the panel answers for mute"; it tells this side, and the keys follow: taken when it
-    // says yes, given back when it says no. The bus work of a change is done by this thread, never by the mute worker.
+    // says yes (its first connection to the sound server), given back when it says no (its end); a sound server that goes and
+    // comes back moves no key. The bus work of a change is done by this thread, never by the mute worker.
     let (changed, changes) = mpsc::channel::<()>();
     let keys_thread = thread::Builder::new().name("mute-keys".into()).spawn({
         let duty = Arc::clone(&duty);

@@ -218,6 +218,16 @@ fn press(mute: &MuteControl, kind: Kind) -> Receiver<bool> {
     done
 }
 
+/// What the worker says of «the panel answers for mute»; returns when it has said yes.
+fn answers_for_mute(mute: &MuteControl) -> Receiver<bool> {
+    let (tx, said) = mpsc::channel();
+    mute.subscribe(Box::new(move |on| {
+        let _ = tx.send(on);
+    }));
+    while !said.recv_timeout(HANG_GUARD).expect("the worker answers for mute") {}
+    said
+}
+
 /// The first state that satisfies `pred` within `secs`; states that do not are skipped (and returned in `seen`).
 fn expect(rx: &Receiver<AudioState>, what: &str, secs: u64, mut pred: impl FnMut(&AudioState) -> bool) -> AudioState {
     let t = Instant::now();
@@ -400,6 +410,32 @@ fn a_mute_key_pressed_on_a_dying_server_is_let_go() {
     assert_eq!(press(&h.mute(), Kind::Output).try_recv(), Ok(true), "no server: answered at once");
     st.start_pulse();
     expect(&rx, "the worker lives and finds the next server", 10, |s| s.available);
+}
+
+/// The sound server restarts: the panel goes on answering for mute, so the keys stay where they are (each change of that answer is a
+/// score of calls to the shortcut service). A press while there is no server is answered at once, one after its return is asked.
+#[test]
+fn a_restarted_server_does_not_change_who_answers_for_mute() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let (h, rx) = worker(st.owned_config());
+    // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
+    let h = std::mem::ManuallyDrop::new(h);
+    let mute = h.mute();
+    let said = answers_for_mute(&mute);
+    expect(&rx, "first state", 10, |s| s.available);
+    st.stop_pulse(true);
+    expect(&rx, "unavailable", 5, |s| !s.available);
+    assert_eq!(press(&mute, Kind::Output).try_recv(), Ok(true), "no connection: answered at once");
+    st.start_pulse();
+    expect(&rx, "available again", 10, |s| s.available);
+    assert_eq!(said.try_iter().collect::<Vec<_>>(), Vec::<bool>::new(), "the restart changed who answers for mute");
+    // the new connection takes presses: the server is stopped before this one, so no answer to it can exist
+    st.freeze_pulse();
+    let done = press(&mute, Kind::Output);
+    assert_eq!(done.try_recv(), Err(TryRecvError::Empty), "asked over the new connection");
+    st.stop_pulse(true);
+    assert_eq!(done.recv_timeout(HANG_GUARD), Ok(true));
 }
 
 /// A server that hangs and does not die: the library gives the question up, the press is answered «not taken», and the connection
