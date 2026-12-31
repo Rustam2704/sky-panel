@@ -3,8 +3,8 @@
 //! - categories "Icons" then "Look" (the plasmoids' `config.qml`, `ConfigModel`), the Icons page first (config.qml:6-14);
 //! - Apply is enabled once the page signalled a change (`wasConfigurationChangedSignalSent`, :40, :166-170) and is cleared by Apply, OK
 //!   and by opening a page (:467, :459, :143);
-//! - OK = apply and close (:456-461); Apply = `saveConfig()` (:464-469); while the last write stands refused, OK and the prompt's Apply
-//!   leave the window on the page that shows the error;
+//! - OK = apply and close (:456-461); Apply = `saveConfig()` (:464-469); when a write was refused since the last of them, OK and the
+//!   prompt's Apply leave the window on the page;
 //! - Cancel, Escape and the window's close button = `closing()` (:42-49, :80-85): with Apply enabled the "Apply Settings" prompt opens
 //!   (Apply / Discard / Cancel, :382-402) and the window stays; otherwise it closes;
 //! - choosing another category with Apply enabled asks the same (:287-296); Discard opens the page anyway, the old page's session is closed
@@ -108,6 +108,8 @@ pub struct Shell {
     pub apply_enabled: bool,
     /// the count of changes the page's session had when last looked at
     seen_runs: u32,
+    /// the count of refused changes the page's session had at the last `apply`
+    seen_refusals: u32,
     prompt: Option<Prompt>,
     /// the window should go away
     pub quit: bool,
@@ -167,6 +169,7 @@ impl Shell {
             builds: super::updates::installed_builds(),
             apply_enabled: false,
             seen_runs: 0,
+            seen_refusals: 0,
             prompt: None,
             quit: false,
         }
@@ -184,6 +187,7 @@ impl Shell {
             page: Page::Updates(Box::new(page)),
             apply_enabled: false,
             seen_runs: 0,
+            seen_refusals: 0,
             prompt: None,
             quit: false,
         }
@@ -216,17 +220,20 @@ impl Shell {
         }
         self.apply_enabled = false;
         self.seen_runs = 0;
+        self.seen_refusals = 0;
     }
 
-    /// `applyAction`: `saveConfig()`, the button is disabled again. False when the page's last write was refused: what was written before
-    /// it is saved, but the page has to stay, with the text that is not written and with the error it shows (`Session::error`).
+    /// `applyAction`: `saveConfig()`, the button is disabled again. False when a write of the page was refused since the last call, by this
+    /// one or before it (a field writes when it loses the focus): the accepted writes are saved, but the page has to stay, with what is
+    /// not written. A refusal is answered once: the next call with nothing refused anew is true, though the page still shows the error.
     pub(crate) fn apply(&mut self) -> bool {
         if let Page::Icons(p) = &mut self.page { p.commit_pending_text(); }
         self.apply_enabled = false;
         match self.page.session() {
             Some(session) => {
                 session.save();
-                session.error.is_none()
+                let refusals = session.refusals;
+                std::mem::replace(&mut self.seen_refusals, refusals) == refusals
             }
             None => true,
         }
@@ -512,6 +519,7 @@ impl Shell {
         self.page = Page::Updates(Box::new(page));
         self.apply_enabled = false;
         self.seen_runs = 0;
+        self.seen_refusals = 0;
     }
 }
 
@@ -653,25 +661,36 @@ mod tests {
         assert!(pos_p_discard < pos_p_cancel, "prompt.discard must precede prompt.cancel in Tab order");
     }
 
-    /// A settings window without a screen over one command item; `refused` says which writes the helper refuses, by their first argument.
+    /// Which writes the helper refuses, by their first argument.
+    type Refused = fn(&str) -> bool;
+
+    /// A settings window without a screen over one command item.
     struct Stand {
         ui: Ui,
         pal: Pal,
         gst: GuiState,
         shell: Shell,
         /// the commands other than `get` that the helper was given
-        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// what the helper refuses from now on
+        refused: std::sync::Arc<std::sync::Mutex<Refused>>,
     }
 
     impl Stand {
-        fn new(refused: fn(&str) -> bool) -> Stand {
+        fn new(refused: Refused) -> Stand {
+            Stand::over(true, refused)
+        }
+
+        /// `readable`: the helper answers `get`.
+        fn over(readable: bool, refused: Refused) -> Stand {
             let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
             let env = |k: &str| std::env::var(k).ok();
             let session = crate::data::sessionconfig::SessionConfig::read(&env);
-            let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counter = writes.clone();
+            let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refused = std::sync::Arc::new(std::sync::Mutex::new(refused));
+            let (log, refuses) = (writes.clone(), refused.clone());
             let factory = move || {
-                let counter = counter.clone();
+                let (log, refuses) = (log.clone(), refuses.clone());
                 let mut state = serde_json::json!({
                     "items": [{"kind": "command", "id": "one", "color": null, "font": null, "gap": 0, "scale": 1.0, "visible": true}],
                     "look": {},
@@ -679,10 +698,12 @@ mod tests {
                 // a folder under a file cannot be made: the session's backup is not written anywhere
                 Runner::new(std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/none")), move |cmd: &[String]| {
                     if cmd[0] != "get" {
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        log.lock().expect("log").push(cmd.join(" "));
+                    } else if !readable {
+                        return Outcome { code: 1, stdout: String::new(), stderr: "unreadable".to_string() };
                     }
                     if cmd[0] == "set" {
-                        if refused(&cmd[1]) {
+                        if refuses.lock().expect("refuses")(&cmd[1]) {
                             return Outcome { code: 1, stdout: String::new(), stderr: "refused".to_string() };
                         }
                         let (path, value) = cmd[1].split_once('=').expect("path=value");
@@ -697,13 +718,14 @@ mod tests {
                 gst: GuiState::default(),
                 shell: Shell::new(Box::new(factory)),
                 writes,
+                refused,
             };
             stand.click(260.0, 60.0);
             stand
         }
 
         fn writes(&self) -> usize {
-            self.writes.load(std::sync::atomic::Ordering::SeqCst)
+            self.writes.lock().expect("writes").len()
         }
 
         fn pass(&mut self, ev: Option<Ev>) {
@@ -734,6 +756,15 @@ mod tests {
                 }
             }
             panic!("no text field on the page");
+        }
+
+        /// Types into every text field of the page: each widget gets the focus in turn, so each field but the last writes on its way.
+        fn type_in_every_field(&mut self) {
+            for id in self.gst.order.clone() {
+                self.gst.focus = Some(id);
+                self.pass(None);
+                self.pass(Some(Ev::Text("q".to_string())));
+            }
         }
 
         fn pending(&self) -> bool {
@@ -799,5 +830,43 @@ mod tests {
         assert!(!stand.shell.quit, "the window closed over a number that was not written");
         stand.click(836.0, 674.0);
         assert!(stand.shell.quit, "nothing is left to apply: Cancel closes the window without a question");
+    }
+
+    #[test]
+    fn ok_closes_a_window_whose_settings_could_not_be_read() {
+        let mut stand = Stand::over(false, |_| false);
+        assert_eq!(stand.error().as_deref(), Some("unreadable"));
+        stand.click_ok();
+        assert!(stand.shell.quit, "no write was refused, and the window does not close");
+    }
+
+    /// Both texts of the item were refused when they lost the focus; by the time of OK the helper takes the command again, not the click.
+    /// OK writes the click first, so the write it ends with is an accepted one.
+    #[test]
+    fn ok_keeps_the_window_when_the_first_of_its_two_writes_is_refused() {
+        let mut stand = Stand::new(|_| true);
+        stand.type_in_every_field();
+        *stand.refused.lock().expect("refused") = |arg| arg.contains("click");
+        let before = stand.writes();
+        stand.click_ok();
+        let made: Vec<String> = stand.writes.lock().expect("writes")[before..].to_vec();
+        assert!(made.len() >= 2 && made[0].contains("click") && made[1].contains("exec"), "OK wrote {made:?}");
+        assert_eq!(stand.error(), None, "the write after the refused one was accepted");
+        assert!(!stand.shell.quit, "the window closed over a text that was not written");
+        assert!(stand.pending(), "the text stays in its field");
+    }
+
+    #[test]
+    fn ok_after_a_refusal_it_has_answered_closes_the_window() {
+        let mut stand = Stand::new(|_| true);
+        stand.gst.focus = Some(id_of("icons.gap"));
+        stand.pass(None);
+        stand.pass(Some(Ev::Text("7".to_string())));
+        stand.click_ok();
+        assert!(!stand.shell.quit, "the window closed over a number that was not written");
+        let writes = stand.writes();
+        stand.click_ok();
+        assert_eq!(stand.writes(), writes, "the second OK has nothing to write");
+        assert!(stand.shell.quit, "nothing was refused since the first OK, and the window does not close");
     }
 }

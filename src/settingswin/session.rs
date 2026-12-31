@@ -638,13 +638,15 @@ pub struct Session {
     pub error: Option<String>,
     /// how many changes the page made (the shell's Apply button follows it)
     pub runs: u32,
+    /// how many changes of the page were refused (the shell's OK stays with the page that has a new one); a failed read is not one
+    pub(crate) refusals: u32,
 }
 
 impl Session {
     /// Opens the session: one `get`.
     pub fn open(runner: Runner) -> Session {
         let config_dir = runner.config_dir.clone();
-        let mut s = Session { runner, config_dir, state: Value::Null, saved: None, dirty: false, error: None, runs: 0 };
+        let mut s = Session { runner, config_dir, state: Value::Null, saved: None, dirty: false, error: None, runs: 0, refusals: 0 };
         s.exec(&["get".to_string()]);
         if s.saved.is_none() {
             s.saved = Some(s.state.clone());
@@ -704,6 +706,7 @@ impl Session {
             self.dirty = true;
             self.runs += 1;
         } else {
+            self.refusals += 1;
             if kept {
                 drop_backup(&self.config_dir);
             }
