@@ -1615,16 +1615,19 @@ fn the_trial_clone_has_a_new_identity_and_the_new_key() {
     assert!(!clone["connection"].contains_key("timestamp"));
 }
 
-/// The owner's limit: a command that has not reached ip-config in time is given up on, that active connection only.
+/// The owner's limit: a command that has not reached ip-config in time is given up on, that active connection only. (NetworkManager
+/// still holds the activation; for one that is gone see `an_attempt_whose_activation_is_gone_ends_without_a_word_at_its_deadline`.)
 #[test]
 fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = Menu::with_timeout(&fake, Duration::from_millis(80));
     handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    *fake.data.lock().unwrap() = beta_going(40);
     handle.command(WifiCommand::Activate { key });
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
+    fake.change(nothing_active(30));
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     // Beta's key has worked before: not a password question
     assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:failed".into()));
@@ -2306,6 +2309,77 @@ fn a_disconnect_of_a_network_that_never_started_does_not_drop_the_one_in_use() {
     let (result, sent) = disconnect_after_a_read(other, Some("read failed"));
     assert_eq!(result, Ok("/A/new".into()), "the answer of the disconnect; the calls sent: {sent:?}");
     assert!(matches!(&sent[..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
+}
+
+/// Beta's activation waits in NetworkManager for the end of Alpha's: the device has not started it, and the read shows it in `state`.
+fn beta_queued(state: u32) -> NmData {
+    let mut data = beta_going(110);
+    data.actives[0].state = state;
+    data.actives.push(NmActive { path: "/A/alpha".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 3, ..NmActive::default() });
+    data
+}
+
+/// "Disconnect" of a network whose connect call was answered and whose activation the device has not started yet: the last read holds
+/// that very activation, so the press is not refused, and what is ended is the activation itself. (A disconnect of the device ends
+/// what the device is on, and the one that waits would go on.) An activation that is over there is not one to end.
+#[test]
+fn a_disconnect_of_a_network_that_waits_for_the_device_ends_its_own_activation() {
+    for state in [0, 1] {
+        let (result, sent) = disconnect_after_a_read(beta_queued(state), None);
+        assert_eq!(result, Ok("/A/new".into()), "state {state}: the answer of the disconnect; the calls sent: {sent:?}");
+        assert!(matches!(&sent[..], [NmAction::Deactivate { active }] if active == "/A/new"), "state {state}: {sent:?}");
+    }
+    let (result, sent) = disconnect_after_a_read(beta_queued(4), None);
+    assert_eq!((result, sent.len()), (Err("Network is not active".into()), 0), "{sent:?}");
+    // the read shows the device on it, connected: the device is what is disconnected, as for any network in use
+    let (result, sent) = disconnect_after_a_read(connected(beta_going(100)), None);
+    assert_eq!(result, Ok("/A/new".into()));
+    assert!(matches!(&sent[..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
+}
+
+/// Beta's connect call was answered, the device was never seen on it, and its deadline has come with NetworkManager saying `data`, or
+/// failing with `error`: the calls that followed the connect and the picture the menu gets.
+fn at_the_deadline(data: NmData, error: Option<&str>) -> (Vec<NmAction>, WifiSnapshot) {
+    use worker::{Message, Worker};
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let (tx, messages) = mpsc::channel();
+    let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
+    // the deadline has come as soon as the command is given: the test, not a clock, says when the worker looks at it
+    let mut worker = Worker::new(fake.clone(), tx, latest.clone(), Box::new(|| {}), Duration::ZERO);
+    worker.read();
+    let key = build_rows(&sae_beta(), "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
+    worker.handle(Message::Command(WifiCommand::Activate { key }));
+    worker.handle(next_done(&messages));
+    *fake.data.lock().unwrap() = data;
+    *fake.read_error.lock().unwrap() = error.map(String::from);
+    worker.expire_attempts();
+    worker.publish();
+    let snapshot = latest.lock().unwrap().clone();
+    // the calls go out in the order they were issued: what the deadline had caused stands before this one
+    worker.handle(Message::Command(WifiCommand::SetWireless(true)));
+    let mut sent = wait_actions(&fake, 2);
+    while !matches!(sent.last(), Some(NmAction::SetWireless(true))) {
+        sent = wait_actions(&fake, sent.len() + 1);
+    }
+    sent.pop();
+    (sent.split_off(1), snapshot)
+}
+
+/// The deadline of an attempt the device never started: NetworkManager is asked whether its activation still exists. One that is gone
+/// was replaced by another network: nothing timed out and there is nothing to deactivate. One that is there is given up on, and so is
+/// one NetworkManager does not answer about.
+#[test]
+fn an_attempt_whose_activation_is_gone_ends_without_a_word_at_its_deadline() {
+    let mut other = sae_beta();
+    other.actives.push(NmActive { path: "/A/alpha".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    let (sent, s) = at_the_deadline(connected(other), None);
+    assert!(sent.is_empty() && s.last_failure.is_none(), "{sent:?}, {:?}", s.last_failure);
+    assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
+    for (data, error) in [(beta_queued(0), None), (sae_beta(), Some("read failed"))] {
+        let (sent, s) = at_the_deadline(data, error);
+        assert!(matches!(&sent[..], [NmAction::Deactivate { active }] if active == "/A/new"), "{error:?}: {sent:?}");
+        assert!(s.last_failure.as_ref().is_some_and(|f| f.timeout && f.ssid == "Beta"), "{error:?}: {:?}", s.last_failure);
+    }
 }
 
 /// The same for the radio turned off while a network is connecting.

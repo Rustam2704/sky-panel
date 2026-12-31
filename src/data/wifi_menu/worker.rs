@@ -93,6 +93,16 @@ struct Attempt {
     early: Option<Early>,
 }
 
+/// The worker's own word on whether a row's network is being connected ([`Worker::connecting`]).
+enum Connecting {
+    No,
+    /// The device is on it, as far as is known.
+    OnDevice,
+    /// NetworkManager holds this active connection of it, and the device has not been seen on it: it may still wait there for the end
+    /// of the network before it.
+    Waiting(String),
+}
+
 /// An activation the device started (prepare, 40) while the attempt did not yet know its own active connection.
 struct Early {
     active: String,
@@ -715,11 +725,29 @@ impl Worker {
     }
 
     /// The worker's own record that this very network is being connected. The click's mark goes with the answer of the connect
-    /// call, and the last read may be older than the activation: until the next one the attempt answers. After it only an attempt
-    /// whose activation was seen on the device does (it ends with that activation); one that never started may have been replaced
-    /// by another network, and what the device is on is the read's to say.
-    fn connecting(&self, device: &str, key: &WifiRowKey) -> bool {
-        self.attempts.get(device).is_some_and(|a| a.key == *key && !a.timed_out && (a.started || self.unseen(a.answered)))
+    /// call, and the last read may be older than the activation: until the next one the attempt answers. After it an attempt whose
+    /// activation was seen on the device does (it ends with that activation), and one that has not started does while the read holds
+    /// its own active connection, not ending or over. One whose active connection is not there may have been replaced by another
+    /// network, and what the device is on is the read's to say. (That absence ends no attempt here: the signal that explains it may
+    /// still be on its way.)
+    fn connecting(&self, device: &str, key: &WifiRowKey) -> Connecting {
+        let Some(attempt) = self.attempts.get(device).filter(|a| a.key == *key && !a.timed_out) else { return Connecting::No };
+        if attempt.started {
+            return Connecting::OnDevice;
+        }
+        match (&attempt.active, self.own_state(attempt)) {
+            (Some(active), Some(0 | 1)) => Connecting::Waiting(active.clone()),
+            (_, Some(2)) => Connecting::OnDevice,
+            _ if self.unseen(attempt.answered) => Connecting::OnDevice,
+            _ => Connecting::No,
+        }
+    }
+
+    /// The state of the attempt's own active connection in the last read: 0 unknown (it waits), 1 activating, 2 activated, 3 ending,
+    /// 4 over; `None` when it is not there, or the attempt does not know its path yet.
+    fn own_state(&self, attempt: &Attempt) -> Option<u32> {
+        let own = attempt.active.as_ref()?;
+        self.raw.actives.iter().find(|a| &a.path == own).map(|a| a.state)
     }
 
     /// The user turned the radio off: no attempt is wanted any more, its end is not a failure and its late answer is not news.
@@ -1010,10 +1038,19 @@ impl Worker {
     /// D5: the user's command is given up on when its deadline passes before the device got as far as ip-config. Only that active
     /// connection is deactivated (`Manager.DeactivateConnection` leaves the device free to fall back to another network;
     /// `Device.Disconnect` would block autoconnect, `nm-device.c:15237`).
-    fn expire_attempts(&mut self) {
+    /// An attempt the device never started may have been replaced by another network long ago: NetworkManager is read once now, and
+    /// when the attempt's own active connection is not there any more the attempt is over, with nothing failed and nothing to end.
+    /// (Its own failure, had there been one, was recorded when its signal came.) A read that fails says nothing of it.
+    pub(super) fn expire_attempts(&mut self) {
         let now = Instant::now();
         let expired: Vec<String> = self.attempts.iter().filter(|(_, a)| a.deadline.is_some_and(|d| d <= now) && !a.timed_out).map(|(d, _)| d.clone()).collect();
+        let waiting = |attempt: &Attempt| !attempt.started && attempt.active.is_some();
+        let known = expired.iter().filter_map(|d| self.attempts.get(d)).any(waiting) && self.read();
         for device in expired {
+            if known && self.attempts.get(&device).is_some_and(|a| waiting(a) && self.own_state(a).is_none()) {
+                self.end_attempt(&device);
+                continue;
+            }
             let Some(attempt) = self.attempts.get_mut(&device) else { continue };
             attempt.deadline = None;
             attempt.timed_out = true;
@@ -1115,8 +1152,8 @@ impl Worker {
         self.changed = true;
     }
 
-    /// Ask NetworkManager for its picture and draw the conclusions a change allows.
-    pub(super) fn read(&mut self) {
+    /// Ask NetworkManager for its picture and draw the conclusions a change allows. Whether it answered.
+    pub(super) fn read(&mut self) -> bool {
         self.changed = false;
         match self.bus.read() {
             Ok(data) => self.raw = data,
@@ -1131,7 +1168,7 @@ impl Worker {
                 if self.nm_down {
                     self.raw = NmData::default();
                 }
-                return;
+                return false;
             }
         }
         self.nm_down = false;
@@ -1143,6 +1180,7 @@ impl Worker {
         self.scan_refused.retain(|path, _| raw.devices.iter().any(|d| &d.path == path));
         self.user_refused.retain(|path| raw.devices.iter().any(|d| &d.path == path));
         self.scan_wait.retain(|path, asked| raw.devices.iter().any(|d| &d.path == path) && !scan_over(raw, read_at, path, *asked));
+        true
     }
 
     /// `handler.cpp:686-751` `requestScan`: every Wi-Fi device that may scan is asked, not more often than [`SCAN_LIMIT`]
@@ -1188,7 +1226,7 @@ impl Worker {
     }
 
     /// Publish a new snapshot and wake the menu, when it differs from the last one.
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         let mut errors = self.errors.clone();
         let mut asking = HashSet::new();
         for row in build_rows(&self.raw, "", &HashMap::new(), &HashSet::new()) {
@@ -1265,7 +1303,9 @@ pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKe
 
 /// `handler.cpp:207,293-371,479`: the exact objects of a row's action — the profile, the device and the access point, or the
 /// device; never a search by name. `connecting`: the worker's own word for this row, whatever the row says ([`Worker::connecting`]).
-fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData, connecting: bool) -> Result<NmAction, String> {
+/// A disconnect takes the device, which ends what the device is on and leaves an activation that waits for it to go on; for a network
+/// that may still wait it takes that network's own active connection.
+fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData, connecting: Connecting) -> Result<NmAction, String> {
     match command {
         WifiCommand::Activate { .. } => row
             .saved_connection_path
@@ -1287,10 +1327,12 @@ fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData, connecting
             Ok(NmAction::Rekey { connection: connection.clone(), device: row.device_path.clone(), psk: psk.clone() })
         }
         WifiCommand::Deactivate { .. } => {
-            if !connecting && !row.is_active && row.state != WifiState::Connecting && row.state != WifiState::Deactivating {
-                return Err("Network is not active".into());
+            let used = row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating);
+            match connecting {
+                Connecting::Waiting(active) => Ok(NmAction::Deactivate { active }),
+                Connecting::No if !used => Err("Network is not active".into()),
+                Connecting::No | Connecting::OnDevice => Ok(NmAction::Disconnect { device: row.device_path.clone() }),
             }
-            Ok(NmAction::Disconnect { device: row.device_path.clone() })
         }
         _ => Err("not a row's command".into()),
     }
