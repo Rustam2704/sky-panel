@@ -67,11 +67,26 @@ fn matches(row: &Row, query: &str) -> bool {
 
 struct Card<'a> {
     group: &'a Group,
-    rows: Vec<&'a Row>,
+    rows: Vec<CardRow<'a>>,
     x: f64,
     y: f64,
     height: f64,
-    row_heights: Vec<f64>,
+}
+
+/// A row with its combos laid out: the height comes from the places the combos are drawn at.
+struct CardRow<'a> {
+    row: &'a Row,
+    places: Vec<Place>,
+    height: f64,
+}
+
+/// Where a combo stands in the key column of its row.
+struct Place {
+    line: usize,
+    /// from the left edge of the column
+    x: f64,
+    /// the «or» before it; a combo that begins a line has none
+    or: Option<f64>,
 }
 
 fn chip_width(g: &mut Gui, key: &str) -> f64 {
@@ -82,20 +97,34 @@ fn combo_width(g: &mut Gui, keys: &[String]) -> f64 {
     keys.iter().map(|k| chip_width(g, k)).sum::<f64>() + 4.0 * keys.len().saturating_sub(1) as f64
 }
 
-fn row_height(g: &mut Gui, row: &Row, key_width: f64) -> f64 {
-    let mut lines = 1;
-    let mut used = 0.0;
-    for (i, combo) in row.keys.iter().enumerate() {
-        let width = combo_width(g, combo) + if i == 0 { 0.0 } else { g.text_w(OR, T::SMALL) + 18.0 };
-        if used > 0.0 && used + width > key_width {
-            lines += 1;
-            used = combo_width(g, combo);
-        } else {
-            used += width;
+/// Lays the combos of a row into lines of the key column.
+fn place_combos(g: &mut Gui, row: &Row, key_width: f64) -> Vec<Place> {
+    let or_w = g.text_w(OR, T::SMALL) + 18.0;
+    let mut line = 0;
+    let mut x = 0.0;
+    let mut places = Vec::with_capacity(row.keys.len());
+    for combo in &row.keys {
+        let width = combo_width(g, combo);
+        let mut or = None;
+        if x > 0.0 && x + or_w + width > key_width {
+            line += 1;
+            x = 0.0;
+        } else if x > 0.0 {
+            or = Some(x + 5.0);
+            x += or_w;
         }
+        places.push(Place { line, x, or });
+        x += width + 10.0;
     }
+    places
+}
+
+fn card_row<'a>(g: &mut Gui, row: &'a Row, key_width: f64) -> CardRow<'a> {
+    let places = place_combos(g, row, key_width);
+    let lines = places.last().map_or(1, |place| place.line + 1);
     let action_lines = g.wrap(&row.action, T::NORMAL, 194.0).len();
-    (lines as f64 * 26.0 + 10.0).max(action_lines as f64 * 21.0 + 12.0).max(40.0)
+    let height = (lines as f64 * 26.0 + 10.0).max(action_lines as f64 * 21.0 + 12.0).max(40.0);
+    CardRow { row, places, height }
 }
 
 fn cards<'a>(g: &mut Gui, groups: &'a [Group], query: &str, body: Rect) -> (Vec<Card<'a>>, f64) {
@@ -105,18 +134,17 @@ fn cards<'a>(g: &mut Gui, groups: &'a [Group], query: &str, body: Rect) -> (Vec<
     let mut columns = [0.0_f64, 0.0];
     let mut result = Vec::new();
     for group in groups {
-        let rows: Vec<_> = group.rows.iter().filter(|row| matches(row, query)).collect();
+        let rows: Vec<_> = group.rows.iter().filter(|row| matches(row, query)).map(|row| card_row(g, row, key_width)).collect();
         if rows.is_empty() { continue }
-        let row_heights: Vec<_> = rows.iter().map(|row| row_height(g, row, key_width)).collect();
-        let height = 44.0 + row_heights.iter().sum::<f64>() + 8.0;
+        let height = 44.0 + rows.iter().map(|row| row.height).sum::<f64>() + 8.0;
         let col = usize::from(columns[1] < columns[0]);
-        result.push(Card { group, rows, x: body.x + col as f64 * (width + gap), y: body.y + columns[col], height, row_heights });
+        result.push(Card { group, rows, x: body.x + col as f64 * (width + gap), y: body.y + columns[col], height });
         columns[col] += height + 14.0;
     }
     (result, columns.into_iter().fold(0.0, f64::max))
 }
 
-fn draw_combo(g: &mut Gui, keys: &[String], mut x: f64, y: f64) -> f64 {
+fn draw_combo(g: &mut Gui, keys: &[String], mut x: f64, y: f64) {
     for key in keys {
         let width = chip_width(g, key);
         let r = Rect::new(x, y, width, 22.0);
@@ -125,7 +153,6 @@ fn draw_combo(g: &mut Gui, keys: &[String], mut x: f64, y: f64) -> f64 {
         g.text_in(r, key, T::SMALL, Align::Centre);
         x += width + 4.0;
     }
-    x - 4.0
 }
 
 fn draw_card(g: &mut Gui, card: &Card<'_>, width: f64, offset: f64) {
@@ -137,25 +164,16 @@ fn draw_card(g: &mut Gui, card: &Card<'_>, width: f64, offset: f64) {
     g.label(Rect::new(card.x + 14.0, y + 12.0, width - 28.0, 24.0), &card.group.title, heading);
     let mut row_y = y + 44.0;
     let key_x = card.x + 218.0;
-    let key_width = width - 26.0 - 204.0;
-    for (row, height) in card.rows.iter().zip(&card.row_heights) {
+    for CardRow { row, places, height } in &card.rows {
         for (line, text) in g.wrap(&row.action, T::NORMAL, 194.0).iter().enumerate() {
             g.text(card.x + 14.0, row_y + 7.0 + line as f64 * 21.0, text, T::NORMAL);
         }
-        let mut x = key_x;
-        let mut cy = row_y + 7.0;
-        for (index, combo) in row.keys.iter().enumerate() {
-            let combo_w = combo_width(g, combo);
-            let or_w = if index == 0 { 0.0 } else { g.text_w(OR, T::SMALL) + 18.0 };
-            if x > key_x && x + or_w + combo_w > key_x + key_width {
-                x = key_x;
-                cy += 26.0;
+        for (combo, place) in row.keys.iter().zip(places) {
+            let y = row_y + 7.0 + place.line as f64 * 26.0;
+            if let Some(or) = place.or {
+                g.text(key_x + or, y + 4.0, OR, T::SMALL.dim(0.75));
             }
-            if x > key_x {
-                g.text(x + 5.0, cy + 4.0, OR, T::SMALL.dim(0.75));
-                x += or_w;
-            }
-            x = draw_combo(g, combo, x, cy) + 10.0;
+            draw_combo(g, combo, key_x + place.x, y);
         }
         row_y += *height;
     }
@@ -335,6 +353,39 @@ mod tests {
         endpoint.close();
         window.woken();
         assert_eq!(window.exit, Some(0));
+    }
+
+    #[test]
+    fn a_row_of_the_sheet_is_as_high_as_the_lines_its_combos_are_drawn_on() {
+        let ui_env = |key: &str| std::env::var(key).ok();
+        let session = SessionConfig::read(&ui_env);
+        let mut ui = Ui::load(&ui_env, THEME, &session).expect("ui");
+        let mut pixmap = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut state = GuiState::default();
+        let pal = Pal::sky_menu(THEME);
+        let mut g = Gui::new(&mut ui, &mut pixmap, &mut state, &pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: false });
+        let combo = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let two = vec![combo(&["Meta", "Tab"]), combo(&["Alt", "F4"])];
+        let three = vec![combo(&["Meta", "Tab"]), combo(&["Alt", "F4"]), combo(&["F5"])];
+        // the combos side by side, with «or» between them and the 10 px after each combo that has a next one
+        let line = |g: &mut Gui, combos: &[Vec<String>]| {
+            let or_w = g.text_w(OR, T::SMALL) + 18.0;
+            combos.iter().map(|c| combo_width(g, c)).sum::<f64>() + (combos.len() - 1) as f64 * (or_w + 10.0)
+        };
+        let row_height = |g: &mut Gui, combos: &[Vec<String>], key_width: f64| {
+            let groups = [Group { title: "Group".into(), rows: vec![Row { action: "Go".into(), keys: combos.to_vec() }] }];
+            // the key column is what a card of half the body leaves beside its action column (see `cards`)
+            let body = Rect::new(0.0, 0.0, (key_width + 230.0) * 2.0 + 28.0, 500.0);
+            let (cards, _) = cards(g, &groups, "", body);
+            cards[0].rows[0].height
+        };
+        for (combos, slack) in [(&two, 10.0), (&three, 20.0)] {
+            let full = line(&mut g, combos);
+            assert_eq!(row_height(&mut g, combos, full + 1.0), 40.0, "they fit on one line");
+            for short in [1.0, slack - 1.0, slack + 1.0] {
+                assert_eq!(row_height(&mut g, combos, full - short), 62.0, "{} combos, {short} px too wide for one line", combos.len());
+            }
+        }
     }
 
     #[test]
