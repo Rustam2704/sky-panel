@@ -47,6 +47,15 @@ struct Line {
     soft: bool,
 }
 
+impl Line {
+    /// The characters of this line inside the selection `a..b` (`a < b`); `None` when the selection has no place of this line. The
+    /// places of a line are those [`line_of`] gives it: `end` is one of them (the newline) only when the line is not `soft`.
+    fn selected(self, a: usize, b: usize) -> Option<(usize, usize)> {
+        let begins_here_or_above = if self.soft { a < self.end } else { a <= self.end };
+        (begins_here_or_above && b > self.start).then(|| (a.max(self.start), b.min(self.end)))
+    }
+}
+
 /// Text measuring, the `Gui`'s in the widget and a fixed-width one in the tests.
 trait Measure {
     fn wrap(&mut self, paragraph: &str, max: f64) -> Vec<String>;
@@ -409,8 +418,7 @@ impl Gui<'_> {
                     continue;
                 }
                 let mut on_text = None;
-                if focused && a != b && a <= l.end && b > l.start {
-                    let (sa, sb) = (a.max(l.start), b.min(l.end));
+                if let Some((sa, sb)) = l.selected(a, b).filter(|_| focused && a != b) {
                     let xa = g.text_w(&seg(&chars, l.start, sa), t);
                     // a selection that goes on past the line's end is painted to the wrap width (GTK 3 [from memory])
                     let xb = if b > l.end { wrap_w.max(xa) } else { g.text_w(&seg(&chars, l.start, b), t) };
@@ -593,11 +601,16 @@ mod tests {
         }
 
         fn pass<R>(&mut self, ev: Option<Ev>, mods: Mods, f: impl FnOnce(&mut Gui) -> R) -> R {
+            self.painted(ev, mods, f).0
+        }
+
+        /// A pass and the picture it painted.
+        fn painted<R>(&mut self, ev: Option<Ev>, mods: Mods, f: impl FnOnce(&mut Gui) -> R) -> (R, Pixmap) {
             let mut pm = Pixmap::new(300, 300).expect("pixmap");
             let mut g = Gui::new(&mut self.ui, &mut pm, &mut self.st, &self.pal, Pass { dpr: 1.0, ev, mods, paint: true });
             let out = f(&mut g);
             g.finish();
-            out
+            (out, pm)
         }
     }
 
@@ -633,6 +646,46 @@ mod tests {
         rig.st.focus = None;
         let out = rig.pass(None, Mods::default(), |g| g.text_area("n", AREA, &mut text, true, &look));
         assert!(out.finished);
+    }
+
+    /// The bytes of the visual line `i` of the area `AREA` (not scrolled) in a picture of 1 px per px, the text's width only.
+    fn line_bytes(pm: &Pixmap, look: &AreaLook, lh: f64, i: usize) -> Vec<u8> {
+        let view = AREA.inset(1.0);
+        let row = |k: usize| (view.y + look.top + k as f64 * lh).ceil() as usize;
+        let (x0, x1) = ((view.x + look.left) as usize, (view.right() - look.right) as usize);
+        (row(i)..row(i + 1) - 1).flat_map(|y| pm.data()[(y * 300 + x0) * 4..(y * 300 + x1) * 4].to_vec()).collect()
+    }
+
+    #[test]
+    fn a_selection_from_the_start_of_a_wrapped_line_leaves_the_line_above_unpainted() {
+        let mut rig = Rig::new();
+        let look = AreaLook::new(FieldLook::sky(&rig.pal), &rig.pal);
+        let mut text = String::from("some words of a note that are long enough to be wrapped on three lines or more of the area");
+        let (lines, lh) = rig.pass(None, Mods::default(), |g| {
+            let t = field_text_style(&look.field, true);
+            (layout(&text, AREA.w - 2.0 - look.left - look.right, &mut GuiMeasure { g, t }), g.text_h(t))
+        });
+        assert!(lines.len() > 2 && lines[0].soft && lines[1].soft, "{lines:?}");
+        // a press on the second line, Home, Shift+End: the second line's characters but the last place, which is the third line's
+        let y = AREA.y + 1.0 + look.top + lh * 1.5;
+        rig.pass(Some(Ev::Down(80.0, y)), Mods::default(), |g| g.text_area("n", AREA, &mut text, true, &look));
+        rig.pass(Some(Ev::Up(80.0, y)), Mods::default(), |g| g.text_area("n", AREA, &mut text, true, &look));
+        let home = Some(Ev::Key(Key::Home, Mods::default()));
+        let (_, bare) = rig.painted(home, Mods::default(), |g| g.text_area("n", AREA, &mut text, true, &look));
+        let shift = m(true, false);
+        let (_, sel) = rig.painted(Some(Ev::Key(Key::End, shift)), shift, |g| g.text_area("n", AREA, &mut text, true, &look));
+        assert_eq!(rig.st.edits[&id_of_n()].te, TextEdit { cursor: lines[1].end - 1, anchor: lines[1].start });
+        assert!(line_bytes(&bare, &look, lh, 1) != line_bytes(&sel, &look, lh, 1), "the second line is painted as selected");
+        assert!(line_bytes(&bare, &look, lh, 0) == line_bytes(&sel, &look, lh, 0), "the first line, where nothing is selected, is painted as selected");
+        // the newline of a line that ends a paragraph is a selected place of that line: its blank end is painted
+        let mut text = String::from("ab\ncd");
+        let at = |rig: &mut Rig, te: TextEdit, text: &mut String| {
+            rig.st.edits.get_mut(&id_of_n()).expect("the area's edit state").te = te;
+            rig.painted(None, Mods::default(), |g| g.text_area("n", AREA, text, true, &look)).1
+        };
+        let bare = at(&mut rig, TextEdit { cursor: 4, anchor: 4 }, &mut text);
+        let sel = at(&mut rig, TextEdit { cursor: 4, anchor: 2 }, &mut text);
+        assert!(line_bytes(&bare, &look, lh, 0) != line_bytes(&sel, &look, lh, 0), "the selected newline is not painted");
     }
 
     fn id_of_n() -> Id {
