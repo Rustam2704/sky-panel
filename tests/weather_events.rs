@@ -308,8 +308,17 @@ fn a_request_that_fails_after_the_return_does_not_inherit_the_old_wait() {
     assert_eq!((retry["delay"].as_i64(), retry["next"].as_f64()), (Some(1), Some(1060.0)));
 }
 
+/// The temperature of the forecast in the cache, for a `placed` that says which forecast it was called with.
+fn cached_temp(paths: &Paths) -> Option<f64> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&paths.cache).expect("cache")).expect("json");
+    v["current"]["temperature_2m"].as_f64()
+}
+
 /// "Auto" follows the place at the moment its first forecast is there, whoever fetched it: the worker, the menu's search, or the menu
 /// opened again after the search's own request failed.
+///
+/// Each call is an event that names its forecast. A call made where none is due is found by the next one that is, or, when the worker has
+/// ended, by what is left.
 #[test]
 fn a_forecast_that_appears_for_another_place_is_told_once() {
     let forecast = |lat: f64, lon: f64, temp: f64| {
@@ -321,33 +330,32 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
     put(&paths.location, "50.5 28.5\nFirst\n");
     put(&paths.cache, &forecast(50.5, 28.5, 1.0));
     let fake = Fake::new(None);
-    let told = Arc::new(AtomicUsize::new(0));
-    let t = Arc::clone(&told);
-    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| { t.fetch_add(1, Ordering::SeqCst); Followed::Off }));
+    let (told, followed) = channel();
+    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |paths| {
+        told.send(cached_temp(paths)).expect("told");
+        Followed::Off
+    }));
     let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
-    let count = |want: usize, what: &str| {
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(told.load(Ordering::SeqCst), want, "{what}");
-    };
+    let called = |want: f64, what: &str| assert_eq!(followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Some(want)), "{what}");
     temp(1);
-    count(1, "the forecast found at the start");
+    called(1.0, "the forecast found at the start");
+    // a newer forecast of the same place: no call
     put(&paths.cache, &forecast(50.5, 28.5, 2.0));
     temp(2);
-    count(1, "a newer forecast of the same place");
-    // another place is chosen and its request fails; the menu, opened again, gets the forecast
+    // another place is chosen and its request fails: no call, there is no forecast of it yet; the menu, opened again, gets the forecast
     put(&paths.location, "52.25 21.0\nSecond\n");
     h.nudge();
     assert!(wait_for(&rx, 5.0, |s| s.reading.is_none() && s.offline).is_some());
-    count(1, "no forecast of it yet");
     put(&paths.cache, &forecast(52.25, 21.0, 3.0));
     temp(3);
-    count(2, "the menu's forecast of the new place");
+    called(3.0, "the menu's forecast of the new place");
     // the menu's search: the place and its forecast between two looks of the worker
     put(&paths.location, "40.5 -3.5\nThird\n");
     put(&paths.cache, &forecast(40.5, -3.5, 4.0));
     temp(4);
-    count(3, "the search's forecast");
+    called(4.0, "the search's forecast");
     h.stop();
+    assert!(followed.try_recv().is_err(), "called without a new place's forecast");
 }
 
 /// A forecast of the place `50.5 28.5`, `age` seconds old.
@@ -363,28 +371,31 @@ fn a_zone_that_could_not_be_set_is_tried_again_with_the_next_forecast_of_the_pla
     put(&paths.location, "50.5 28.5\nFirst\n");
     put(&paths.cache, &forecast_here(1.0, 30.0));
     let fake = Fake::new(None);
-    let told = Arc::new(AtomicUsize::new(0));
-    let t = Arc::clone(&told);
-    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| {
-        if t.fetch_add(1, Ordering::SeqCst) == 0 { Followed::Failed("sudo".into()) } else { Followed::Set("Europe/Warsaw".into()) }
+    let (told, followed) = channel();
+    let calls = AtomicUsize::new(0);
+    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |paths| {
+        told.send(cached_temp(paths)).expect("told");
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 { Followed::Failed("sudo".into()) } else { Followed::Set("Europe/Warsaw".into()) }
     }));
     let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
-    let count = |want: usize, what: &str| {
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(told.load(Ordering::SeqCst), want, "{what}");
-    };
+    let called = |want: f64, what: &str| assert_eq!(followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Some(want)), "{what}");
     temp(1);
-    count(1, "the forecast found at the start");
+    called(1.0, "the forecast found at the start");
+    // woken without a new forecast: no call. The second snapshot says that the turn of the first is over: a call made in it was made with
+    // the forecast of the start
     h.nudge();
     put(&paths.retry, &format!(r#"{{"next":{},"delay":15}}"#, weather::wall_now() + 900.0));
-    count(1, "woken without a new forecast");
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.offline).is_some(), "woken by the record of a failure");
+    std::fs::remove_file(&paths.retry).expect("rm");
+    assert!(wait_for(&rx, HANG_GUARD, |s| !s.offline).is_some(), "woken by the end of the record");
     put(&paths.cache, &forecast_here(2.0, 20.0));
     temp(2);
-    count(2, "the next forecast of the same place");
+    called(2.0, "the next forecast of the same place");
+    // the place is taken: no call
     put(&paths.cache, &forecast_here(3.0, 10.0));
     temp(3);
-    count(2, "the place is taken");
     h.stop();
+    assert!(followed.try_recv().is_err(), "called for a place that is taken");
 }
 
 #[test]
