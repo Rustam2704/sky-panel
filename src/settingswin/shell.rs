@@ -542,9 +542,11 @@ mod tests {
 
         let r = Rect::new(5.0, 6.0, 160.0, 40.0);
 
-        // Hover pass: pointer is inside r, but not down
+        // Hover pass: pointer is inside r, but not down. The row has the focus already: the press gives it the focus, and a focused
+        // row has a ring, which alone would tell the two pictures apart whatever the pressed fill does
         let mut pm_hover = Pixmap::new(170, 52).expect("pm");
         let mut gst_hover = GuiState::default();
+        gst_hover.focus = Some(id_of("cat.Icons"));
         {
             let mut g = Gui::new(&mut ui, &mut pm_hover, &mut gst_hover, &pal, Pass {
                 dpr: 1.0,
@@ -570,6 +572,7 @@ mod tests {
             g.finish();
         }
 
+        assert_eq!(gst_hover.focus, gst_press.focus, "both pictures are of a focused row");
         assert_ne!(pm_hover.data(), pm_press.data(), "pressed visual feedback must differ from hover");
     }
 
