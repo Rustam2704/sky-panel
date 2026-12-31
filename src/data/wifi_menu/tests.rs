@@ -703,7 +703,7 @@ fn second_activate_wins() {
     // one call at a time reaches NetworkManager: the second waits behind the held first
     fake.release();
     wait_actions(&fake, 2);
-    std::thread::sleep(Duration::from_millis(50));
+    calls_ended(&handle, 0);
     let s = handle.snapshot();
     assert_ne!(
         s.rows
@@ -1215,7 +1215,7 @@ fn scanning_lasts_until_the_device_reports_a_newer_scan() {
     wait_for(&handle, |s| s.scanning);
     assert_eq!(fake.wait_scans(1), 1);
     fake.change(raw.clone());
-    std::thread::sleep(Duration::from_millis(50));
+    settled(&fake, &handle);
     assert!(handle.snapshot().scanning, "the old scan's age says nothing new");
     raw.devices[0].last_scan_ms = 0;
     fake.change(raw);
@@ -1243,7 +1243,7 @@ fn a_refresh_is_news_until_its_scan_is_done() {
     // NetworkManager's next read still shows the scan before the request; then the newer one
     raw.devices[0].last_scan_ms = 60_000;
     fake.change(raw.clone());
-    std::thread::sleep(Duration::from_millis(50));
+    settled(&fake, &handle);
     assert!(handle.snapshot().refreshing);
     raw.devices[0].last_scan_ms = 0;
     fake.change(raw);
@@ -1330,7 +1330,7 @@ fn an_actions_error_while_closed_is_shown_at_the_next_opening_only() {
     let (_fake, handle) = refused_save(true);
     wait_for(&handle, save_refused);
     handle.set_menu(MenuState::Open);
-    std::thread::sleep(Duration::from_millis(50));
+    calls_ended(&handle, 0);
     assert!(save_refused(&handle.snapshot()));
     handle.set_menu(MenuState::Closed);
     handle.set_menu(MenuState::Open);
@@ -2095,7 +2095,7 @@ fn an_attempt_does_not_adopt_an_activation_it_did_not_start() {
     wait_actions(&fake, 1);
     fake.state(retrying_alpha(40, 1), 40, 30, 0);
     fake.state(retrying_alpha(100, 2), 100, 90, 0);
-    std::thread::sleep(Duration::from_millis(100));
+    fake.wait_events_handled();
     fake.release();
     // the answer arrives after the foreign activation ended: it does not make it the attempt's
     assert_quiet(&fake, &handle, 1);
@@ -2130,7 +2130,7 @@ fn an_own_activation_that_failed_before_the_answer_is_the_attempts_failure() {
     // the worker reads which activation the device started when it sees prepare: the end comes only after that read
     fake.wait_activating_asked(1);
     fake.fail(fixture(), 53);
-    std::thread::sleep(Duration::from_millis(100));
+    fake.wait_events_handled();
     fake.release();
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Alpha").state, WifiState::Failed("status:check_key".into()));
@@ -2186,7 +2186,7 @@ fn an_empty_read_at_prepare_after_the_answer_is_confirmed_at_a_later_state() {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
     handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
     wait_actions(&fake, 1);
-    std::thread::sleep(Duration::from_millis(100));
+    calls_ended(&handle, 0);
     fake.state(nothing_active(40), 40, 30, 0);
     fake.wait_activating_asked(1);
     let trial = trying(fixture(), "Alpha");
@@ -2206,7 +2206,7 @@ fn an_empty_read_at_prepare_before_the_answer_is_confirmed_by_the_answer() {
     fake.state(nothing_active(40), 40, 30, 0);
     fake.wait_activating_asked(1);
     fake.state(connected(trying(fixture(), "Alpha")), 100, 90, 0);
-    std::thread::sleep(Duration::from_millis(100));
+    fake.wait_events_handled();
     fake.release();
     assert_persisted_trial(&fake);
 }
@@ -2238,7 +2238,7 @@ fn another_network_that_succeeds_does_not_replace_the_one_a_key_was_tried_for() 
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
     handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
     wait_actions(&fake, 1);
-    std::thread::sleep(Duration::from_millis(100));
+    calls_ended(&handle, 0);
     fake.state(trying(fixture(), "Alpha"), 40, 30, 0);
     let mut beta = fixture();
     beta.actives.push(NmActive { path: "/A/beta".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
