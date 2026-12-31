@@ -21,9 +21,14 @@
 //!   `CANCEL_ON_SET` in the worker's poll says so, and the requests in flight at a step are neither samples nor losses. A kernel
 //!   that refuses the per-send id of the send stamps (`SCM_TS_OPT_ID`, Linux < 6.13) makes the socket drop the send stamps on the
 //!   first refused `sendmsg` (logged once, `ping-stamps`); the send time is then the clock just before `send`.
-//! * Not copied (not verified against the iputils source, which is not in this tree): a request answered more than once (`DUP!`) is
-//!   one sample, whichever request it is; a failed `sendto` (no route) records nothing and the next tick tries again (iputils may
-//!   exit there; the engine would restart it).
+//! * A send that fails is a named difference. iputils treats it as a hard local error and pretends the packet was sent
+//!   (`ping_common.c`, «Hard local error. Pretend we sent packet»), and `-O` prints `no answer yet` for it at the next interval:
+//!   the original recorded one loss per failed send. The worker records nothing for a failed send (no route, for one) and the next
+//!   tick tries the same sequence number again; while sends fail with a route present, the last sample goes stale and the bar shows
+//!   «Measuring…».
+//! * Not copied: a request answered more than once (`DUP!`) is one sample, whichever request it is (not verified against the
+//!   iputils source, which is not in this tree); a reply from another address than the target is dropped, where iputils counts it
+//!   and prints it with «(DIFFERENT ADDRESS!)», so a gateway that answers from another address shows as loss.
 //!
 //! The reader of the samples is [`Pinger::summary`] (the statistics of `Pinger.summary`); the sender/receiver loop is generic over a
 //! [`Wire`] so tests drive it with a socket pair instead of the network.
@@ -549,7 +554,9 @@ const WINDOW: u16 = 64;
 /// per wake, whatever number of intervals passed, as the old deadline loop did). The first reply to a request records `(now, rtt)`; a
 /// reply and a tick ready at the same wake: the reply is taken first. One wake reads at most [`WINDOW`] events: `poll` is
 /// level-triggered, so what is left wakes the loop again at once, together with `stop` and the tick, and replies that come faster than
-/// they are read hold up neither. `mono_now` is the clock of the samples (`now`); the round-trip time is the difference of the wire's
+/// they are read hold up neither. So the reply is sure to be taken first only while no more than [`WINDOW`] events are queued: beyond
+/// that the last request's reply can be unread when the tick is accounted (a loss is recorded, and a sample when the reply is read).
+/// `mono_now` is the clock of the samples (`now`); the round-trip time is the difference of the wire's
 /// stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the wire's clock just before the send where
 /// the kernel gave none), so neither depends on when this thread got the CPU. `alive` is cleared when the loop ends for any reason.
 ///
