@@ -5,16 +5,6 @@ use std::sync::{Condvar, MutexGuard};
 /// How long a test waits for an event before it fails; never the thing waited for.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// Stands for «the model has handled the answer (`Message::Done`) of a refused discovery start», and for nothing else. There is no event to
-/// wait for: such an answer leaves the status as it was, so nothing is published. The pause can miss a wrong handling that comes after it.
-/// On a right program the test fails only if `Scanning` is not published by its end: the action starts before that snapshot is published.
-const REFUSED_SCAN_ANSWER: Duration = Duration::from_millis(30);
-
-/// Stands for «a `StopDiscovery` asked by the closing of the menu has reached the fake», and for nothing else. There is no event to wait for:
-/// an action is asked by a thread of its own, so a marker event sent after the close may be handled before that action is recorded, and
-/// «nothing was asked» publishes nothing. The pause can miss a stop that comes after it, but cannot fail on a right program.
-const NO_STOP_PAUSE: Duration = Duration::from_millis(60);
-
 /// Which actions fail, and with what.
 type Failing = Option<(fn(&BtAction) -> bool, String)>;
 
@@ -433,8 +423,7 @@ fn receive_mode_is_published_changed_and_absent_when_unavailable() {
     fake.change(fixture());
     assert_eq!(wait_for(&handle, |s| s.receive.is_none()).receive, None);
     handle.command(BtCommand::SetReceive(ReceiveMode::Trusted));
-    // a pause, not a marker event: a wrongly asked action reaches the fake by a thread of its own, which may come after the marker
-    thread::sleep(Duration::from_millis(20));
+    settled(&handle);
     assert_eq!(fake.actions().len(), 1, "an unavailable receiver cannot be changed");
 }
 
@@ -529,7 +518,6 @@ fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
 
 /// Wait until the model has no action in flight and has published what came of it: [`BtHandle::settled`]. Not while the test holds an
 /// action (`hold_power`, `hold_pair`).
-#[allow(dead_code)]
 fn settled(menu: &Menu) {
     menu.settled().recv_timeout(LIMIT).expect("the model's actions did not end");
 }
@@ -607,7 +595,7 @@ fn refresh_scans_and_in_progress_is_not_an_error() {
     *fake.fail.lock().unwrap() = Some((|a| matches!(a, BtAction::StartDiscovery { .. }), "org.bluez.Error.InProgress: Operation already in progress".to_string()));
     handle.command(BtCommand::Scan);
     assert_eq!(wait_actions(&fake, 1), [BtAction::StartDiscovery { adapter: "/org/bluez/hci0".into() }]);
-    thread::sleep(REFUSED_SCAN_ANSWER);
+    settled(&handle);
     assert_eq!(handle.snapshot().status, BtStatus::Scanning);
     // closing the menu ends a running discovery
     let mut scanning = fixture();
@@ -629,7 +617,7 @@ fn closing_the_menu_leaves_another_programs_discovery_alone() {
     let (fake, handle) = open(scanning);
     wait_for(&handle, |s| s.devices.len() == 4);
     handle.set_visible(false);
-    thread::sleep(NO_STOP_PAUSE);
+    settled(&handle);
     assert!(fake.actions().is_empty(), "{:?}", fake.actions());
 }
 
