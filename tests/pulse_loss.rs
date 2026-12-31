@@ -462,8 +462,12 @@ fn a_mute_key_pressed_on_a_server_without_devices_is_answered() {
     let Some(mut st) = Stack::new() else { return };
     st.start();
     st.pactl(&["unload-module", "module-null-sink"]);
-    // the stock configuration's own: it puts up a sink of its own while there is no other
-    st.pactl(&["unload-module", "module-always-sink"]);
+    // the stock configuration's own: it puts up a sink of its own while there is no other. A server whose configuration never loaded
+    // it may refuse to unload it, and that is no failure of this step
+    if !st.command("pactl").args(["unload-module", "module-always-sink"]).status().expect("pactl").success() {
+        let loaded = st.pactl_out(&["list", "short", "modules"]);
+        assert!(!loaded.contains("module-always-sink"), "module-always-sink is loaded and was not unloaded: {loaded}");
+    }
     Stack::wait_until("no devices", || ["sinks", "sources"].iter().all(|what| st.pactl_out(&["list", "short", what]).trim().is_empty()));
     let (h, rx) = worker(st.owned_config());
     // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
