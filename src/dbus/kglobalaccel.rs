@@ -375,7 +375,7 @@ fn reconcile(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &m
     if held.checked { return; }
     match adopt_orphans(svc, env) {
         Ok(()) => held.checked = true,
-        // the service did not answer: asked again at the next change
+        // the service did not answer: asked again at the next registration, or when the keys go back
         Err(e) => log::warn("mute-keys-orphans-failed", &[("error", &e)]),
     }
     if record_exists(env) {
@@ -390,10 +390,15 @@ fn take_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &m
     take_mute_bindings(svc, env, held);
 }
 
+/// What a log line of a change of the mute keys that was not made names as the event that makes it.
+const AT_REGISTRATION: &str = "at the next registration";
+
 /// The take of both mute bindings, all or nothing. A key is taken in two steps, off the stock action and then onto the panel's
 /// own, and a take that stopped between them would leave the key on no action. So the first step that fails gives the whole
-/// take up at once, in one pass, and the keys are plasma-pa's again. When the service does not answer the give-back either, the
-/// record stays for the next change of the duty, the next registration or the stop.
+/// take up at once, in one pass and over the same connection, and the keys are plasma-pa's again. What takes them again is the
+/// next registration ([`register_all`]: kglobalacceld restarted, or the listener connected anew) and nothing else: the mute
+/// worker says «I answer for mute» once in its life. When the service does not answer the give-back either, the record stays
+/// for that registration or for the stop.
 fn take_mute_bindings(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
     for b in mute_bindings() {
         let failed = match take_stock(svc, env, b) {
@@ -403,7 +408,7 @@ fn take_mute_bindings(svc: &impl Service, env: &impl Fn(&str) -> Option<String>,
         let Some((event, error)) = failed else { continue };
         log::warn(event, &[("action", b.action), ("error", &error)]);
         hand_back(svc, env, held);
-        log::warn("mute-keys-take-undone", &[("error", &error)]);
+        log::warn("mute-keys-take-undone", &[("error", &error), ("again", AT_REGISTRATION)]);
         return;
     }
     held.holding = true;
@@ -425,11 +430,10 @@ fn hand_back(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &m
     held.holding = false;
 }
 
-/// A connection for the calls of a stop or a change of the keys, with the 2 s method timeout of the other short commands. The limit
-/// is per call and a stop makes several: a kglobalacceld that does not answer holds the caller (the panel's event loop in `Drop`)
-/// for 2 s at each of them; the record stays. Before its calls the caller also waits for the lock of the keys (`Duty::lock`, taken
-/// in `apply`), which a registration in progress holds over calls on the listener's connection, up to 25 s each
-/// (`dbus::CALL_TIMEOUT`).
+/// A connection for giving the keys back, at the stop or when the mute worker ends, with the 2 s method timeout of the other short
+/// commands; the take is not made over it (see `apply`). The limit is per call and a stop makes several: a kglobalacceld that does
+/// not answer holds the caller (the panel's event loop in `Drop`) for 2 s at each of them; the record stays. Before its calls the
+/// caller also waits for the lock of the keys (`Duty::lock`).
 pub fn connect_session_short() -> zbus::Result<Connection> {
     super::connect_with_timeout(&zbus::address::Address::session()?, std::time::Duration::from_secs(2))
 }
@@ -498,7 +502,9 @@ fn register_binding(svc: &impl Service, b: &Binding) -> zbus::Result<()> {
 
 /// Whether the panel answers for the mute keys, and whether this process holds them. `wanted` is set by the mute worker (the one
 /// who knows it owns the mute state): from its first connection to the sound server to its end, whatever happens to the
-/// connection in between. `holding` is the lock of every change of the keys.
+/// connection in between. `holding` is the lock of every change of the keys. A registration and a take hold it over calls with the
+/// session's ordinary limit, up to 25 s each (`dbus::CALL_TIMEOUT`), so whoever waits for it, the stop on the panel's event loop
+/// included, can wait that long at each call of the one in flight.
 pub struct Duty {
     wanted: AtomicBool,
     closed: AtomicBool,
@@ -513,10 +519,15 @@ impl Duty {
 
 impl Default for Duty { fn default() -> Self { Self::new() } }
 
-/// Bring the keys in line with `duty`: taken while the panel answers for mute, given back when it does not.
-fn apply(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty) {
+/// Bring the keys in line with `duty`: taken while the panel answers for mute, given back when it does not. What is to be done is
+/// known only under the lock of the keys, so the connection is made there. The take goes over `connect`, with the session's
+/// ordinary limit for a call, as a registration does: a kglobalacceld that is slow (the login, a loaded machine) is waited for, as
+/// the wish to take comes once. For one that does not answer within that either, its restart brings a registration, which takes.
+/// Giving back goes over `connect_short`. The error is of the connection: nothing was changed.
+fn apply<S: Service>(connect: impl FnOnce() -> zbus::Result<S>, connect_short: impl FnOnce() -> zbus::Result<S>, env: &impl Fn(&str) -> Option<String>, duty: &Duty) -> zbus::Result<()> {
     let mut holding = duty.lock();
-    if duty.is_wanted() { take_mute(svc, env, &mut holding); } else { release_mute(svc, env, &mut holding); }
+    if duty.is_wanted() { take_mute(&connect()?, env, &mut holding); } else { release_mute(&connect_short()?, env, &mut holding); }
+    Ok(())
 }
 
 /// `doRegister` + the two `setShortcutKeys` of every binding, then `getComponent`: the whole registration over `svc`. The mute
@@ -542,7 +553,7 @@ pub fn register_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, d
 /// them to the stock one), then every binding is set inactive. Errors are only reported.
 pub fn set_inactive_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty) {
     duty.closed.store(true, Ordering::SeqCst);
-    apply(svc, env, duty);
+    release_mute(svc, env, &mut duty.lock());
     for b in BINDINGS.iter().filter(|b| matches!(b.does, Does::Menu { .. })) {
         if let Err(e) = svc.inactive(b) {
             log::warn("shortcut-inactive-failed", &[("action", b.action), ("error", &e.to_string())]);
@@ -553,7 +564,7 @@ pub fn set_inactive_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String
 /// Where a key press goes: in the panel a calloop channel sender, in tests a std channel.
 pub type Emit = Box<dyn Fn(&'static Binding) + Send>;
 
-/// The running worker (its listener's connection has the session's default method timeout, 25 s per call; the changes of the keys and the stop use `connect_short`). Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
+/// The running worker (its listener's connection and the one of a take of the mute keys have the session's default method timeout, 25 s per call; giving the keys back and the stop use `connect_short`). Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
 pub struct Shortcuts {
     _thread: JoinHandle<()>,
     connect_short: fn() -> zbus::Result<Connection>,
@@ -588,11 +599,10 @@ fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, connect_short: fn(
         let duty = Arc::clone(&duty);
         move || {
             for () in changes {
-                match connect_short() {
-                    Ok(conn) => apply(&conn, &process_env, &duty),
-                    // when the listener's own connection was lost too, its registration over the new one applies the state;
-                    // otherwise the wish waits for the next change of the duty, the next registration or the stop
-                    Err(e) => log::warn("mute-keys-no-bus", &[("error", &e.to_string())]),
+                // without a bus the wish waits for the next registration: the listener's own connection, when it was lost too,
+                // comes back with one; a wish to give back is also met by the stop
+                if let Err(e) = apply(connect, connect_short, &process_env, &duty) {
+                    log::warn("mute-keys-no-bus", &[("error", &e.to_string()), ("again", AT_REGISTRATION)]);
                 }
             }
         }
@@ -838,6 +848,19 @@ mod tests {
         fn component(&self) -> zbus::Result<String> { Ok(component_path(COMPONENT)) }
     }
 
+    /// A connection to the stand-in, as `apply` makes one for itself.
+    impl Service for &Fake {
+        fn stock_held(&self, id: &[&str]) -> zbus::Result<Vec<Seq>> { (**self).stock_held(id) }
+        fn set_stock(&self, id: &[&str], keys: Vec<Seq>) -> zbus::Result<()> { (**self).set_stock(id, keys) }
+        fn holder(&self, key: i32) -> zbus::Result<Option<(String, String)>> { (**self).holder(key) }
+        fn clear_own(&self, b: &Binding) -> zbus::Result<()> { (**self).clear_own(b) }
+        fn register_own(&self, b: &Binding) -> zbus::Result<Vec<Seq>> { (**self).register_own(b) }
+        fn inactive(&self, b: &Binding) -> zbus::Result<()> { (**self).inactive(b) }
+        fn component(&self) -> zbus::Result<String> { (**self).component() }
+    }
+    /// A change of the keys where it does not matter which limit its calls have.
+    fn apply(svc: &Fake, env: &impl Fn(&str) -> Option<String>, duty: &Duty) { super::apply(|| Ok(svc), || Ok(svc), env, duty).unwrap(); }
+
     fn env(dir: &crate::scratch::ScratchDir) -> impl Fn(&str) -> Option<String> {
         let home = dir.path().to_string_lossy().into_owned();
         move |key: &str| (key == "HOME").then(|| home.clone())
@@ -1051,11 +1074,53 @@ mod tests {
             apply(&svc, &env, &wanted);
             assert_keys_on_stock(&svc, &env, b.action);
             assert!(!wanted.lock().holding);
-            // the next change takes them
-            apply(&svc, &env, &wanted);
+            // the wish to take does not come again: the next registration takes them
+            register_all(&svc, &env, &wanted).unwrap();
             assert_keys_taken(&svc, b.action);
             assert!(wanted.lock().holding);
         }
+    }
+
+    // the wish to take comes once, so a slow service is waited for: the take has the ordinary limit. The short one is for the
+    // way back, which the panel's event loop may be waiting for
+    #[test]
+    fn the_take_has_the_ordinary_limit_and_the_give_back_the_short_one() {
+        let dir = crate::scratch::ScratchDir::new("keys-limits");
+        let env = env(&dir);
+        let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+        let made = std::cell::RefCell::new(Vec::new());
+        let ordinary = || { made.borrow_mut().push("ordinary"); Ok(&svc) };
+        let short = || { made.borrow_mut().push("short"); Ok(&svc) };
+        let life = duty(true);
+        super::apply(ordinary, short, &env, &life).unwrap();
+        assert_keys_taken(&svc, "taken");
+        assert_eq!(made.take(), ["ordinary"], "the take");
+        life.wanted.store(false, Ordering::SeqCst);
+        super::apply(ordinary, short, &env, &life).unwrap();
+        assert_keys_on_stock(&svc, &env, "given back");
+        assert_eq!(made.take(), ["short"], "the give-back");
+        // the panel is stopping: whatever the mute worker said last, nothing is taken any more
+        life.wanted.store(true, Ordering::SeqCst);
+        life.closed.store(true, Ordering::SeqCst);
+        super::apply(ordinary, short, &env, &life).unwrap();
+        assert_keys_on_stock(&svc, &env, "stopping");
+        assert_eq!(made.take(), ["short"], "a change that comes behind the stop");
+    }
+
+    // no bus at the one moment the wish to take came: nothing is changed, and the next registration takes the keys
+    #[test]
+    fn a_take_that_found_no_bus_is_made_by_the_next_registration() {
+        let dir = crate::scratch::ScratchDir::new("keys-no-bus");
+        let env = env(&dir);
+        let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+        let no_bus = || -> zbus::Result<&Fake> { Err(zbus::Error::Failure("no bus".into())) };
+        let wanted = duty(true);
+        assert!(super::apply(no_bus, no_bus, &env, &wanted).is_err());
+        assert!(!wanted.lock().holding);
+        assert_eq!(mute::load_keys_record(&env), Ok(None));
+        register_all(&svc, &env, &wanted).unwrap();
+        assert_keys_taken(&svc, "registered");
+        assert!(wanted.lock().holding);
     }
 
     // the same through the registration, which registers the menu keys all the same
