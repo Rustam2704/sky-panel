@@ -23,6 +23,7 @@ use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfa
 use super::protocols::plasma_shell::client::org_kde_plasma_surface::OrgKdePlasmaSurface;
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::surfaces::{buffer_of, ShadowSet, Ui};
+use super::tooltip::Unsent;
 use crate::items::dock_click::{MenuEntry, MenuId};
 use crate::items::dock_list as list;
 use crate::wayland::kit;
@@ -267,12 +268,16 @@ impl Win {
         &self.surface
     }
 
-    /// The picture to show; attached at once when the window is configured, else at the configure.
-    pub fn set_content(&mut self, env: &mut Env<'_>, pixmap: Pixmap) {
+    /// The picture to show; attached at once when the window is configured, else at the configure: the answer is `Ok` then, and a
+    /// failure is told by [`Win::configured`]. `Err`: the picture could not be sent. That is a failed show: the window's owner
+    /// writes the reason into the journal and ends the window.
+    #[must_use = "a picture that was not sent is a failed show: the window's owner ends the window"]
+    pub fn set_content(&mut self, env: &mut Env<'_>, pixmap: Pixmap) -> Result<(), Unsent> {
         self.content = Some(pixmap);
-        if self.placed.takes_picture() {
-            self.attach(env);
+        if !self.placed.takes_picture() {
+            return Ok(());
         }
+        self.attach(env)
     }
 
     /// The picture covers only the top `rows` logical px of the window (the list on its way in or out). Goes out with the next picture.
@@ -301,9 +306,9 @@ impl Win {
             return;
         }
         // the window's geometry and the size on the screen stay those of the picture that is up: the empty one covers exactly that
-        let Some(buffer) = buffer_of(env.pool, &empty) else { return };
+        let Some(buffer) = buffer_of(env.pool, &empty) else { return self.last_picture_unsent(Unsent::NoBuffer) };
         if buffer.attach_to(&self.surface).is_err() {
-            return;
+            return self.last_picture_unsent(Unsent::NotAttached);
         }
         self.surface.damage_buffer(0, 0, empty.width() as i32, empty.height() as i32);
         if let Some(blur) = &self.blur {
@@ -313,21 +318,29 @@ impl Win {
         self.buffer = Some(buffer);
     }
 
-    /// `xdg_surface.configure` (acknowledged): the picture goes out.
-    pub fn configured(&mut self, env: &mut Env<'_>) {
-        self.placed = Placed::Ready;
-        self.attach(env);
+    /// A last picture that could not be sent: the window is dropped right after whatever happens, so there is nobody to tell and
+    /// nothing to end; the journal gets the reason.
+    fn last_picture_unsent(&self, why: Unsent) {
+        log::warn("dock-win", &[("window", &format!("{:?}", self.which)), ("state", "last-picture-failed"), ("reason", why.word())]);
     }
 
-    fn attach(&mut self, env: &mut Env<'_>) {
-        let Some(pm) = self.content.as_ref() else { return };
+    /// `xdg_surface.configure` (acknowledged): the picture goes out. `Err`: it could not be sent, a failed show as at
+    /// [`Win::set_content`].
+    #[must_use = "a picture that was not sent is a failed show: the window's owner ends the window"]
+    pub fn configured(&mut self, env: &mut Env<'_>) -> Result<(), Unsent> {
+        self.placed = Placed::Ready;
+        self.attach(env)
+    }
+
+    /// Sends the picture, if the window has one, in a new buffer with the window's geometry and the blur under it. `Err`: it
+    /// could not be sent and nothing was committed, so the screen keeps what it had, which before a first picture is nothing.
+    fn attach(&mut self, env: &mut Env<'_>) -> Result<(), Unsent> {
+        let Some(pm) = self.content.as_ref() else { return Ok(()) };
         let (w, h) = self.size;
-        let Some(buffer) = buffer_of(env.pool, pm) else { return };
+        let buffer = buffer_of(env.pool, pm).ok_or(Unsent::NoBuffer)?;
         self.xdg.set_window_geometry(0, 0, w, h);
         self.viewport.set_destination(w, h);
-        if buffer.attach_to(&self.surface).is_err() {
-            return;
-        }
+        buffer.attach_to(&self.surface).map_err(|_| Unsent::NotAttached)?;
         self.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         if let Some(blur) = &self.blur {
             let body = (h - self.tail).max(0);
@@ -346,6 +359,7 @@ impl Win {
         }
         self.surface.commit();
         self.buffer = Some(buffer);
+        Ok(())
     }
 
     /// The window is placed again: another size (the list gained or lost a row) or another anchor (the list went to another slot).

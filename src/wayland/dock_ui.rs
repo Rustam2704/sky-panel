@@ -21,6 +21,7 @@ use super::dock_win::{self, Env, ListLook, MenuLayout, Placement, Spec, Which, W
 use super::drag::DragScroll;
 use super::input::{Button, Effect, Ev, Source};
 use super::surfaces::{ShadowSet, Ui};
+use super::tooltip::Unsent;
 use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
 use crate::data::runapp;
@@ -743,7 +744,10 @@ impl App {
             && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, viewport, bar_entries: &bar_entries, bar_pinned, bar_hover: None, hover, accent, offset }, geo.dpr)
         {
             win.set_shown(viewport.shown(offset));
-            win.set_content(&mut env, pm);
+            if let Err(why) = win.set_content(&mut env, pm) {
+                self.dock_win_unsent(Which::List, generation, why);
+                return false;
+            }
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string()), ("held", if grab.is_some() { "yes" } else { "no" })]);
         dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, bar_hover: None, bar_pressed: None, drag: None, pressed: None, frame_pending: false, grabbed: grab.is_some() });
@@ -788,7 +792,10 @@ impl App {
             let Some(pm) = (if win_h > list_h { dock_win::with_tail(&pm, win_h, l.dpr) } else { Some(pm) }) else { return };
             l.win.set_tail(win_h - list_h);
             l.win.set_shown(viewport.shown(offset));
-            l.win.set_content(&mut env, pm);
+            let generation = l.win.generation;
+            if let Err(why) = l.win.set_content(&mut env, pm) {
+                self.dock_win_unsent(Which::List, generation, why);
+            }
         }
     }
 
@@ -929,7 +936,10 @@ impl App {
         // no picture, no menu: an empty window would hold the pointer and the keyboard
         let Some(pm) = dock_win::paint_menu(ui, &entries, &lay, None, geo.dpr) else { return false };
         let Some(mut win) = Win::open(&mut env, &spec) else { return false };
-        win.set_content(&mut env, pm);
+        if let Err(why) = win.set_content(&mut env, pm) {
+            self.dock_win_unsent(Which::Menu, generation, why);
+            return false;
+        }
         log::info("dock-win", &[("window", "Menu"), ("state", "open"), ("anchor", &format!("{},{}", anchor.0, anchor.1)), ("size", &format!("{}x{}", lay.size.0, lay.size.1)), ("entries", &entries.iter().map(|e| e.label).collect::<Vec<_>>().join("|"))]);
         let m = MenuWin { target: target.clone(), panel, slot: slot.clone(), entries, lay, win, dpr: geo.dpr, hover: None, pressed: None };
         dock.ui.menu = Some(m);
@@ -989,18 +999,21 @@ impl App {
     pub(crate) fn dock_win_configured(&mut self, which: Which, generation: u32) {
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let mut env = Env { globals, compositor, pool, qh };
-        match which {
-            Which::List => {
-                if let Some(l) = dock.ui.list.as_mut().filter(|l| l.win.generation == generation) {
-                    l.win.configured(&mut env);
-                }
-            }
-            Which::Menu => {
-                if let Some(m) = dock.ui.menu.as_mut().filter(|m| m.win.generation == generation) {
-                    m.win.configured(&mut env);
-                }
-            }
+        let sent = match which {
+            Which::List => dock.ui.list.as_mut().filter(|l| l.win.generation == generation).map_or(Ok(()), |l| l.win.configured(&mut env)),
+            Which::Menu => dock.ui.menu.as_mut().filter(|m| m.win.generation == generation).map_or(Ok(()), |m| m.win.configured(&mut env)),
+        };
+        if let Err(why) = sent {
+            self.dock_win_unsent(which, generation, why);
         }
+    }
+
+    /// A picture of one of the dock's windows could not be sent: the show failed. The reason goes into the journal and the window
+    /// goes as one that the compositor ended ([`App::dock_win_done`]). A window that is still being opened is not in `dock.ui`
+    /// yet, so for it the line is all that happens here, and the one who opens it gives it up.
+    fn dock_win_unsent(&mut self, which: Which, generation: u32, why: Unsent) {
+        log::warn("dock-win", &[("window", &format!("{which:?}")), ("state", "picture-failed"), ("reason", why.word())]);
+        self.dock_win_done(which, generation);
     }
 
     /// `xdg_popup.popup_done`: the grab of a menu ended (a click elsewhere); a late event of an older window is ignored.
@@ -1234,6 +1247,7 @@ impl App {
     /// The pointer on a menu: a press and a release on the same entry activate it (Qt `MenuItem`); the highlight follows the pointer.
     fn dock_menu_input(&mut self, ev: Ev) {
         let mut activate: Option<MenuId> = None;
+        let mut unsent: Option<(u32, Unsent)> = None;
         {
             let App { dock, globals, compositor, pool, qh, .. } = self;
             let DockUi { ui, menu, .. } = &mut dock.ui;
@@ -1268,9 +1282,12 @@ impl App {
             if redraw {
                 let mut env = Env { globals, compositor, pool, qh };
                 if let Some(pm) = dock_win::paint_menu(ui, &m.entries, &m.lay, m.hover, m.dpr) {
-                    m.win.set_content(&mut env, pm);
+                    unsent = m.win.set_content(&mut env, pm).err().map(|why| (m.win.generation, why));
                 }
             }
+        }
+        if let Some((generation, why)) = unsent {
+            self.dock_win_unsent(Which::Menu, generation, why);
         }
         if let Some(id) = activate {
             self.dock_menu_activated(id);
