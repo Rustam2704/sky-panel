@@ -36,7 +36,8 @@
 //! device it did not mute itself. While the panel runs it answers for them ([`Does::Mute`], `data::mute`): every registration
 //! takes them from the stock actions (`setForeignShortcutKeys`, the other keys of those actions kept) and sets them on the
 //! panel's own with `NoAutoloading`; the clean stop clears them from the panel's actions and gives them back, so without the
-//! panel Plasma's keys are as shipped. A press is handled on this worker thread, not on the event loop.
+//! panel Plasma's keys are as shipped. The listener's thread only hands a press to the sound worker and returns at once; the
+//! press is carried out, and its OSD is sent, on the sound worker's thread.
 //!
 //! One worker thread, one blocking connection, no timer: it sleeps reading the bus.
 
