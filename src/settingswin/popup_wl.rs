@@ -266,6 +266,14 @@ impl Dispatch2<XdgActivationTokenV1, Popup> for TokenData {
 /// What the surface shows: buffer size, the box's offset in buffer px, the box's picture.
 type Shown = ((u32, u32), (i32, i32), Vec<u8>);
 
+/// A finger that is down.
+struct Finger {
+    id: i32,
+    /// its last place
+    at: (f64, f64),
+    seat: Option<wl_seat::WlSeat>,
+}
+
 /// The client's state.
 struct Popup {
     registry: RegistryState,
@@ -304,8 +312,10 @@ struct Popup {
     /// the last frame could not be sent (its journal line is written once, on the way in)
     unsent: bool,
     exit: Option<i32>,
-    /// the finger that is down: its id and its last place
-    finger: Option<(i32, (f64, f64))>,
+    /// the first finger that is down; the others are nobody's
+    finger: Option<Finger>,
+    /// the seat of the pointer whose place the content knows; `None` once the content was told that it left, and under a finger
+    pointer: Option<wl_seat::WlSeat>,
     /// the serial and the seat of the last button, key or touch
     acted: Option<(u32, wl_seat::WlSeat)>,
     /// the content ended in the pass of that input (not by itself and not dismissed)
@@ -368,6 +378,7 @@ impl Popup {
             unsent: false,
             exit: None,
             finger: None,
+            pointer: None,
             acted: None,
             chosen: false,
             token: None,
@@ -449,6 +460,9 @@ impl Popup {
     }
 
     fn raw(&mut self, raw: Raw) {
+        if raw == Raw::Leave {
+            self.pointer = None;
+        }
         let step = self.gate.step(raw, self.menu_rect());
         self.stepped(step);
     }
@@ -496,6 +510,23 @@ impl Popup {
         }
         self.unsent = true;
         if first { Err(format!("the popup's first frame: {why}")) } else { Ok(()) }
+    }
+
+    /// The finger is gone without having been lifted: no click.
+    fn finger_lost(&mut self) {
+        if self.finger.take().is_some() {
+            self.raw(Raw::Leave);
+        }
+    }
+
+    /// The seat has no such device any more: what the device was doing on the surface ends. Nothing of another seat does, and nothing
+    /// that has ended already.
+    fn device_lost(&mut self, seat: &wl_seat::WlSeat, capability: Capability) {
+        match capability {
+            Capability::Touch if self.finger.as_ref().is_some_and(|f| f.seat.as_ref() == Some(seat)) => self.finger_lost(),
+            Capability::Pointer if self.pointer.as_ref() == Some(seat) => self.raw(Raw::Leave),
+            _ => {}
+        }
     }
 
     /// The surface's buffer: transparent, with the box's picture at its place. Committed only when something on it changed; the
@@ -677,8 +708,14 @@ impl SeatHandler for Popup {
             _ => {}
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        self.device_lost(&seat, capability);
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        // a seat that goes whole does not take its capabilities back first
+        self.device_lost(&seat, Capability::Touch);
+        self.device_lost(&seat, Capability::Pointer);
+    }
 }
 
 impl KeyboardHandler for Popup {
@@ -704,6 +741,9 @@ impl PointerHandler for Popup {
                 continue;
             }
             let (x, y) = e.position;
+            if !matches!(e.kind, PointerEventKind::Leave { .. }) {
+                self.pointer = pointer.data::<PointerData<()>>().map(|d| d.seat().clone());
+            }
             if let PointerEventKind::Press { serial, .. } | PointerEventKind::Release { serial, .. } = e.kind {
                 self.acted = pointer.data::<PointerData<()>>().map(|d| (serial, d.seat().clone()));
             }
@@ -742,30 +782,30 @@ impl TouchHandler for Popup {
         if surface != self.surface || self.finger.is_some() {
             return;
         }
-        self.finger = Some((id, (x, y)));
-        self.acted = touch.data::<TouchData<()>>().map(|d| (serial, d.seat().clone()));
+        let seat = touch.data::<TouchData<()>>().map(|d| d.seat().clone());
+        self.acted = seat.clone().map(|seat| (serial, seat));
+        self.finger = Some(Finger { id, at: (x, y), seat });
+        self.pointer = None;
         self.finger_down(x, y);
     }
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &wl_touch::WlTouch, serial: u32, _: u32, id: i32) {
-        if let Some((_, (x, y))) = self.finger.take_if(|(f, _)| *f == id) {
+        if let Some(Finger { at: (x, y), .. }) = self.finger.take_if(|f| f.id == id) {
             self.acted = touch.data::<TouchData<()>>().map(|d| (serial, d.seat().clone()));
             self.raw(Raw::Button { button: BTN_LEFT, pressed: false, x, y });
             self.raw(Raw::Leave);
         }
     }
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, (x, y): (f64, f64)) {
-        if let Some((_, at)) = self.finger.as_mut().filter(|(f, _)| *f == id) {
-            *at = (x, y);
+        if let Some(finger) = self.finger.as_mut().filter(|f| f.id == id) {
+            finger.at = (x, y);
             self.raw(Raw::Motion(x, y));
         }
     }
     fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        // the compositor took the sequence for a gesture: no click
-        if self.finger.take().is_some() {
-            self.raw(Raw::Leave);
-        }
+        // the compositor took the sequence for a gesture
+        self.finger_lost();
     }
 }
 
@@ -787,8 +827,10 @@ smithay_client_toolkit::delegate_dispatch2!(Popup);
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
     use std::time::Duration;
 
     use super::*;
@@ -817,20 +859,40 @@ mod tests {
             self.say(2, 0, &args);
         }
 
+        /// The object made by the client's last request `opcode` to `object` (its first argument), of those sent since the last look.
+        fn made(&self, object: u32, opcode: u16) -> u32 {
+            self.0.set_nonblocking(true).expect("the socket");
+            let mut bytes = Vec::new();
+            // everything that was sent, up to «nothing more now»
+            let _ = (&self.0).read_to_end(&mut bytes);
+            let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c)).collect();
+            let (mut rest, mut made) = (words.as_slice(), None);
+            while let [to, head, ..] = *rest {
+                let (args, next) = rest.split_at((head >> 16) as usize / 4);
+                if to == object && head & 0xffff == u32::from(opcode) {
+                    made = Some(args[2]);
+                }
+                rest = next;
+            }
+            made.expect("the client asked for the object")
+        }
+
         /// `zwlr_layer_surface_v1.configure`
         fn configure(&self, p: &Popup, width: u32, height: u32) {
             self.say(p.layer.id().protocol_id(), 0, &[1, width, height]);
         }
     }
 
-    /// A content of a fixed size that ends only when it is dismissed.
-    struct Listener;
+    /// A content of a fixed size that writes down the events it is given and ends only when it is dismissed.
+    struct Listener(Rc<RefCell<Vec<Ev>>>);
 
     impl PopupContent for Listener {
         fn size(&mut self, _: &mut Gui) -> (u32, u32) {
             (40, 20)
         }
-        fn frame(&mut self, _: &mut Gui, _: Rect) {}
+        fn frame(&mut self, g: &mut Gui, _: Rect) {
+            self.0.borrow_mut().extend(g.ev.clone());
+        }
         fn done(&self) -> Option<i32> {
             None
         }
@@ -839,18 +901,26 @@ mod tests {
         }
     }
 
+    /// What the compositor has, by its number from 1: two seats, as yet without a device.
+    const GLOBALS: [(&str, u32); 5] = [("wl_compositor", 4), ("wl_shm", 1), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("wl_seat", 5)];
+    /// `wl_seat.capability`, each with the request that makes its device
+    const POINTER: (u32, u16) = (1, 0);
+    const TOUCH: (u32, u16) = (4, 2);
+
     /// The client on a socket whose other end is the test.
     struct Bench {
         far: Far,
+        conn: Connection,
         events: EventLoop<'static, Popup>,
         p: Popup,
+        told: Rc<RefCell<Vec<Ev>>>,
     }
 
     impl Bench {
         fn new() -> Bench {
             let (near, far) = UnixStream::pair().expect("a socket pair");
             let far = Far(far);
-            for (name, (interface, version)) in (1..).zip([("wl_compositor", 4), ("wl_shm", 1), ("zwlr_layer_shell_v1", 4)]) {
+            for (name, (interface, version)) in (1..).zip(GLOBALS) {
                 far.global(name, interface, version);
             }
             // `wl_callback.done` of the round trip that follows the registry
@@ -860,16 +930,144 @@ mod tests {
             let env = |k: &str| std::env::var(k).ok();
             let session = crate::data::sessionconfig::SessionConfig::read(&env);
             let ui = Ui::load(&env, crate::theme::BUILT_IN, &session).expect("a font");
-            let p = Popup::new(&globals, &queue.handle(), ui, crate::theme::BUILT_IN, Box::new(Listener)).expect("a popup");
+            let told = Rc::new(RefCell::new(Vec::new()));
+            let p = Popup::new(&globals, &queue.handle(), ui, crate::theme::BUILT_IN, Box::new(Listener(told.clone()))).expect("a popup");
             let events = EventLoop::try_new().expect("a loop");
-            WaylandSource::new(conn, queue).insert(events.handle()).expect("the source");
-            Bench { far, events, p }
+            WaylandSource::new(conn.clone(), queue).insert(events.handle()).expect("the source");
+            Bench { far, conn, events, p, told }
         }
 
         /// The client reads what was said to it.
         fn read(&mut self) {
             self.events.dispatch(Some(Duration::ZERO), &mut self.p).expect("the client reads");
         }
+
+        /// The seat's object.
+        fn seat(&self, nth: usize) -> u32 {
+            self.p.seat_state.seats().nth(nth).expect("a seat").id().protocol_id()
+        }
+
+        /// The seat gets the one device; the object the client made of it.
+        fn plug(&mut self, seat: u32, (capability, get): (u32, u16)) -> u32 {
+            self.far.say(seat, 0, &[capability]);
+            self.read();
+            self.conn.flush().expect("the client's requests");
+            self.far.made(seat, get)
+        }
+
+        /// The seat has no device any more.
+        fn unplug(&mut self, seat: u32) {
+            self.far.say(seat, 0, &[0]);
+            self.read();
+        }
+
+        /// A finger comes down on the surface.
+        fn down(&mut self, touch: u32, id: u32, (x, y): (u32, u32)) {
+            self.far.say(touch, 0, &[7, 0, self.p.surface.id().protocol_id(), id, x * 256, y * 256]);
+            self.far.say(touch, 3, &[]);
+            self.read();
+        }
+
+        /// The pointer comes onto the surface.
+        fn enter(&mut self, pointer: u32, (x, y): (u32, u32)) {
+            self.far.say(pointer, 0, &[7, self.p.surface.id().protocol_id(), x * 256, y * 256]);
+            self.far.say(pointer, 5, &[]);
+            self.read();
+        }
+
+        /// What the content was told since the last look.
+        fn heard(&self) -> Vec<Ev> {
+            self.told.take()
+        }
+
+        /// A popup on the screen whose box is at (5, 5), with a finger of the seat held on it at (10, 8).
+        fn touched() -> (Bench, u32, u32) {
+            let mut b = Bench::new();
+            b.far.configure(&b.p, 64, 32);
+            let seat = b.seat(0);
+            let touch = b.plug(seat, TOUCH);
+            // the first touch gives the box its place
+            b.down(touch, 0, (5, 5));
+            b.far.say(touch, 1, &[8, 0, 0]);
+            b.far.say(touch, 3, &[]);
+            b.read();
+            assert_eq!(b.heard(), [Ev::Move(0.0, 0.0), Ev::Leave]);
+            b.down(touch, 1, (10, 8));
+            assert_eq!(b.heard(), [Ev::Move(5.0, 3.0), Ev::Down(5.0, 3.0)]);
+            (b, seat, touch)
+        }
+    }
+
+    #[test]
+    fn a_touch_device_that_goes_takes_its_finger_with_it() {
+        let (mut b, seat, _) = Bench::touched();
+        b.unplug(seat);
+        assert_eq!(b.heard(), [Ev::Leave], "the held touch ends without a click");
+        // the device is back: its finger is the first again
+        let touch = b.plug(seat, TOUCH);
+        b.down(touch, 4, (12, 9));
+        assert_eq!(b.heard(), [Ev::Move(7.0, 4.0), Ev::Down(7.0, 4.0)]);
+    }
+
+    #[test]
+    fn a_touch_that_was_cancelled_is_not_ended_again_when_its_device_goes() {
+        let (mut b, seat, touch) = Bench::touched();
+        b.far.say(touch, 4, &[]);
+        b.read();
+        assert_eq!(b.heard(), [Ev::Leave]);
+        b.unplug(seat);
+        assert_eq!(b.heard(), []);
+    }
+
+    #[test]
+    fn a_seat_that_goes_takes_its_finger_with_it_and_another_seat_does_not() {
+        let (mut b, _, _) = Bench::touched();
+        let other = b.seat(1);
+        b.plug(other, TOUCH);
+        b.unplug(other);
+        assert_eq!(b.heard(), [], "the finger is not of that device");
+        // `wl_registry.global_remove` of the finger's seat
+        b.far.say(2, 1, &[4]);
+        b.read();
+        assert_eq!(b.heard(), [Ev::Leave]);
+    }
+
+    #[test]
+    fn a_pointer_that_goes_leaves_the_box_once() {
+        let mut b = Bench::new();
+        b.far.configure(&b.p, 64, 32);
+        let (seat, other) = (b.seat(0), b.seat(1));
+        let pointer = b.plug(seat, POINTER);
+        b.enter(pointer, (5, 5));
+        assert_eq!(b.heard(), [Ev::Move(0.0, 0.0)]);
+        b.plug(other, POINTER);
+        b.unplug(other);
+        assert_eq!(b.heard(), [], "the pointer in the box is not of that device");
+        b.unplug(seat);
+        assert_eq!(b.heard(), [Ev::Leave]);
+        // a pointer that has left has nothing more to end
+        let pointer = b.plug(seat, POINTER);
+        b.enter(pointer, (6, 6));
+        b.far.say(pointer, 1, &[8, b.p.surface.id().protocol_id()]);
+        b.far.say(pointer, 5, &[]);
+        b.read();
+        assert_eq!(b.heard(), [Ev::Move(1.0, 1.0), Ev::Leave]);
+        b.unplug(seat);
+        assert_eq!(b.heard(), []);
+    }
+
+    #[test]
+    fn a_pointer_that_goes_under_a_held_finger_does_not_end_the_touch() {
+        let mut b = Bench::new();
+        b.far.configure(&b.p, 64, 32);
+        let (seat, other) = (b.seat(0), b.seat(1));
+        let pointer = b.plug(seat, POINTER);
+        b.enter(pointer, (5, 5));
+        let touch = b.plug(other, TOUCH);
+        b.down(touch, 0, (10, 8));
+        assert_eq!(b.heard(), [Ev::Move(0.0, 0.0), Ev::Move(5.0, 3.0), Ev::Down(5.0, 3.0)]);
+        b.unplug(seat);
+        assert_eq!(b.heard(), [], "the place the content knows is the finger's");
     }
 
     /// Wider than any picture can be: the frame gets none, and no memory is asked for.
