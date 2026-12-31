@@ -121,9 +121,9 @@ fn no_cache_one_fetch_then_fresh_and_quiet() {
     let (_dir, paths) = sandbox("first");
     let fake = Fake::new(Some(body(12.4)));
     let (h, rx) = start(&paths, &fake, real_now());
-    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first snapshot");
+    let first = rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first snapshot");
     // (the first snapshot may already be the fetched one when the fetch is fast)
-    let got = if first.reading.is_some() { first } else { wait_for(&rx, 3.0, |s| s.reading.is_some()).expect("snapshot after the fetch") };
+    let got = if first.reading.is_some() { first } else { wait_for(&rx, HANG_GUARD, |s| s.reading.is_some()).expect("snapshot after the fetch") };
     let r = got.reading.expect("reading");
     assert_eq!((r.code, r.temp, r.feels, r.tmin, r.tmax), (0, 12, 2, 3, 14)); // round(1.5) = 2 (half to even)
     assert!(!got.offline && !got.stale);
@@ -142,7 +142,7 @@ fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
     let (_dir, paths) = sandbox("fail");
     let fake = Fake::new(None);
     let (h, rx) = start(&paths, &fake, real_now());
-    let s = wait_for(&rx, 3.0, |s| s.offline).expect("offline snapshot");
+    let s = wait_for(&rx, HANG_GUARD, |s| s.offline).expect("offline snapshot");
     assert!(s.reading.is_none());
     let retry: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
     assert_eq!(retry["delay"], 15); // parity: D2-151
@@ -162,7 +162,7 @@ fn the_internet_coming_back_ends_the_wait() {
     let clock = Arc::new(Mutex::new(1_000_000.0));
     let c = Arc::clone(&clock);
     let (h, rx) = start(&paths, &fake, Arc::new(move || *c.lock().unwrap()));
-    assert!(wait_for(&rx, 5.0, |s| s.offline).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.offline).is_some());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     *fake.answer.lock().unwrap() = Some(body(7.0));
     *clock.lock().unwrap() += 60.0;
@@ -170,7 +170,7 @@ fn the_internet_coming_back_ends_the_wait() {
     looked(&paths);
     assert!(rx.try_recv().is_err(), "another reason to look at the files does not end the wait");
     h.back_online(None);
-    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| !s.offline && s.reading.is_some()).is_some());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     *clock.lock().unwrap() += 60.0;
     h.back_online(None);
@@ -191,7 +191,7 @@ fn a_failure_after_the_internet_came_back_waits_a_minute() {
     let clock = Arc::new(Mutex::new(start_at));
     let c = Arc::clone(&clock);
     let (h, rx) = start(&paths, &fake, Arc::new(move || *c.lock().unwrap()));
-    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    assert!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first").offline);
     looked(&paths);
     assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "the wait of the time without the internet");
@@ -217,7 +217,7 @@ fn a_failure_after_the_internet_came_back_waits_a_minute() {
     *fake.answer.lock().unwrap() = Some(body(7.0));
     *clock.lock().unwrap() += 480.0;
     h.nudge();
-    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| !s.offline && s.reading.is_some()).is_some());
     assert!(!paths.retry.exists());
     h.stop();
 }
@@ -232,7 +232,7 @@ fn a_lost_ping_does_not_end_the_wait_of_an_earlier_failure() {
     put(&paths.retry, &record);
     let fake = Fake::new(None);
     let (h, rx) = start(&paths, &fake, Arc::new(move || now));
-    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    assert!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first").offline);
     h.back_online(Some(now - 2.0));
     looked(&paths);
     looked(&paths);
@@ -241,7 +241,7 @@ fn a_lost_ping_does_not_end_the_wait_of_an_earlier_failure() {
     assert_eq!(std::fs::read_to_string(&paths.retry).expect("retry"), record);
     // the same failure inside the gap is the gap's
     h.back_online(Some(now - 700.0));
-    assert!(wait_for(&rx, 5.0, |s| !s.offline).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| !s.offline).is_some());
     h.stop();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
@@ -256,9 +256,9 @@ fn the_return_ends_the_wait_of_a_failure_beside_a_fresh_reading() {
     put(&paths.retry, &format!(r#"{{"delay": 60, "next": {}}}"#, now + 3590.0));
     let fake = Fake::new(None);
     let (h, rx) = start(&paths, &fake, real_now());
-    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    assert!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first").offline);
     h.back_online(Some(now - 30.0));
-    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| !s.offline && s.reading.is_some()).is_some());
     looked(&paths);
     looked(&paths);
     assert!(rx.try_recv().is_err());
@@ -274,7 +274,7 @@ fn a_request_of_the_menu_that_fails_after_the_return_is_the_gaps() {
     put(&paths.cache, &cache_text(3.0, now - 60.0));
     let fake = Fake::new(None);
     let (h, rx) = start(&paths, &fake, real_now());
-    assert!(!rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    assert!(!rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first").offline);
     let lock = std::fs::File::create(&paths.lock).expect("lock");
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).expect("flock");
     h.back_online(Some(now - 30.0));
@@ -335,7 +335,7 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
         told.send(cached_temp(paths)).expect("told");
         Followed::Off
     }));
-    let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
+    let temp = |want: i64| wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
     let called = |want: f64, what: &str| assert_eq!(followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Some(want)), "{what}");
     temp(1);
     called(1.0, "the forecast found at the start");
@@ -345,7 +345,7 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
     // another place is chosen and its request fails: no call, there is no forecast of it yet; the menu, opened again, gets the forecast
     put(&paths.location, "52.25 21.0\nSecond\n");
     h.nudge();
-    assert!(wait_for(&rx, 5.0, |s| s.reading.is_none() && s.offline).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.reading.is_none() && s.offline).is_some());
     put(&paths.cache, &forecast(52.25, 21.0, 3.0));
     temp(3);
     called(3.0, "the menu's forecast of the new place");
@@ -377,7 +377,7 @@ fn a_zone_that_could_not_be_set_is_tried_again_with_the_next_forecast_of_the_pla
         told.send(cached_temp(paths)).expect("told");
         if calls.fetch_add(1, Ordering::SeqCst) == 0 { Followed::Failed("sudo".into()) } else { Followed::Set("Europe/Warsaw".into()) }
     }));
-    let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
+    let temp = |want: i64| wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
     let called = |want: f64, what: &str| assert_eq!(followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Some(want)), "{what}");
     temp(1);
     called(1.0, "the forecast found at the start");
@@ -409,9 +409,9 @@ fn a_forecast_that_names_no_zone_is_followed_again_with_the_next_one() {
         told.send(()).expect("told");
         Followed::NoZone
     }));
-    followed.recv_timeout(Duration::from_secs(5)).expect("the forecast found at the start");
+    followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("the forecast found at the start");
     put(&paths.cache, &forecast_here(2.0, 20.0));
-    followed.recv_timeout(Duration::from_secs(5)).expect("the next forecast of the same place");
+    followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("the next forecast of the same place");
     h.stop();
 }
 
@@ -429,13 +429,13 @@ fn asking_to_follow_reaches_the_place_already_taken_and_a_failure_is_tried_again
         told.send(()).expect("told");
         outcome
     }));
-    followed.recv_timeout(Duration::from_secs(5)).expect("the forecast found at the start");
+    followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("the forecast found at the start");
     let answer = weather::follow_zone(&paths).expect("a running worker");
-    assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(Followed::Failed("sudo".into())));
+    assert_eq!(answer.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Followed::Failed("sudo".into())));
     followed.try_recv().expect("followed for the asker");
     assert!(followed.try_recv().is_err(), "once for one request");
     put(&paths.cache, &forecast_here(2.0, 20.0));
-    followed.recv_timeout(Duration::from_secs(5)).expect("the next forecast of the same place");
+    followed.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("the next forecast of the same place");
     h.stop();
 }
 
@@ -445,7 +445,7 @@ fn asking_without_a_forecast_is_answered() {
     let fake = Fake::new(None);
     let (h, _rx) = start_placed(&paths, &fake, real_now(), Box::new(|_| Followed::NoZone));
     let answer = weather::follow_zone(&paths).expect("a running worker");
-    assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(Followed::NoZone));
+    assert_eq!(answer.recv_timeout(Duration::from_secs_f64(HANG_GUARD)), Ok(Followed::NoZone));
     h.stop();
 }
 
@@ -465,11 +465,11 @@ fn the_menus_python_fetch_is_seen_without_a_request_of_ours() {
     put(&paths.cache, &cache_text(12.4, weather::wall_now() - 5.0));
     let fake = Fake::new(Some(body(99.0)));
     let (h, rx) = start(&paths, &fake, real_now());
-    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    let first = rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first");
     assert_eq!(first.reading.expect("reading").temp, 12);
     // what `weathermenu` -> `panel-weather --fetch` does: flock the lock, write cache.tmp, os.replace, close the lock
     put(&paths.cache, &cache_text(20.0, weather::wall_now()));
-    let s = wait_for(&rx, 2.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 20)).expect("new reading by inotify"); // parity: D2-175
+    let s = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 20)).expect("new reading by inotify"); // parity: D2-175
     assert!(!s.stale);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     h.stop();
@@ -483,7 +483,7 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
     let fake = Fake::new(Some(body(7.0)));
     let (h, rx) = start(&paths, &fake, real_now());
-    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    assert_eq!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first"), Snapshot::EMPTY);
     looked(&paths);
     assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "a fetch is running elsewhere: no request"); // parity: D2-154
@@ -501,7 +501,7 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     let looks = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_NOWRITE);
     let fake = Fake::new(Some(body(8.0)));
     let (h, rx) = start(&paths, &fake, real_now());
-    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    assert_eq!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first"), Snapshot::EMPTY);
     assert!(looks.wait(), "the worker looked at the lock");
     assert!(rx.try_recv().is_err());
     drop(holder);
@@ -524,7 +524,7 @@ fn a_lock_let_go_without_a_close_is_noticed() {
     inotify::add_watch(&looks, &paths.lock, inotify::WatchFlags::CLOSE_NOWRITE).expect("watch");
     let fake = Fake::new(Some(body(8.0)));
     let (h, rx) = start(&paths, &fake, real_now());
-    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    assert_eq!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first"), Snapshot::EMPTY);
     let guard = Timespec { tv_sec: HANG_GUARD as i64, tv_nsec: 0 };
     assert_eq!(poll(&mut [PollFd::new(&looks, PollFlags::IN)], Some(&guard)), Ok(1), "the worker looked at the lock");
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::Unlock).expect("unlock");
@@ -713,11 +713,11 @@ fn the_dim_arrives_as_an_event_at_three_hours() {
     put(&paths.cache, &cache_text(12.4, t - weather::STALE_AFTER + 0.7));
     let fake = Fake::new(None); // stale (> 15 min): a fetch is tried and fails: backoff
     let (h, rx) = start(&paths, &fake, Arc::new(now));
-    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    let first = rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first");
     assert!(!first.stale);
     runs.set(Instant::now()).expect("the clock starts once");
     h.nudge();
-    let dim = wait_for(&rx, 3.0, |s| s.stale).expect("the dimmed snapshot"); // parity: D2-160
+    let dim = wait_for(&rx, HANG_GUARD, |s| s.stale).expect("the dimmed snapshot"); // parity: D2-160
     assert!(dim.reading.is_some() && dim.offline);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     h.stop();
@@ -732,13 +732,13 @@ fn a_clock_jump_and_nudge_reevaluate_the_deadlines() {
     put(&paths.cache, &cache_text(12.4, weather::wall_now() - 800.0)); // due in 100 s
     let fake = Fake::new(Some(body(13.0)));
     let (h, rx) = start(&paths, &fake, now);
-    rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first");
     looked(&paths);
     assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     *jump.lock().expect("lock") = 200.0; // suspend: the wall clock is 200 s ahead of the monotonic timeout
     h.nudge();
-    let s = wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 13)).expect("fetched after the jump");
+    let s = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 13)).expect("fetched after the jump");
     assert!(!s.stale);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     h.stop();
@@ -750,10 +750,10 @@ fn the_cache_removed_shows_no_data_and_is_fetched_again() {
     put(&paths.cache, &cache_text(12.4, weather::wall_now() - 10.0));
     let fake = Fake::new(Some(body(14.0)));
     let (h, rx) = start(&paths, &fake, real_now());
-    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").reading.is_some());
+    assert!(rx.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("first").reading.is_some());
     std::fs::remove_file(&paths.cache).expect("rm");
-    assert!(wait_for(&rx, 2.0, |s| s.reading.is_none()).is_some(), "no data first"); // parity: D2-158
-    let s = wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 14)).expect("fetched again");
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.reading.is_none()).is_some(), "no data first"); // parity: D2-158
+    let s = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 14)).expect("fetched again");
     assert!(!s.offline);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     h.stop();
