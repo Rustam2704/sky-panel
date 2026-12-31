@@ -2,7 +2,7 @@
 //! (`org.sky.WindowMemory`: `/org/sky/Genmon/desktops` property `Json`, `/Memory` method `QueueSwitch(s, d)`).
 //! Covers: the start state by `Get`, `PropertiesChanged`, a click arriving as `QueueSwitch(<real output name>, <number as a double>)`,
 //! a failing `QueueSwitch` (no panic, the worker lives on), the helper going away and a new one being asked again, and the ordering
-//! rule (a `Get` reply is never overtaken by an older signal). `dbus-daemon` runs on a private socket; a missing daemon fails the test.
+//! rule (a `Get` reply does not replace the value of a newer signal). `dbus-daemon` runs on a private socket; a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
@@ -14,7 +14,8 @@ use sky_testbus::TestBus;
 use sky_panel::data::desktops::{active_cell, Desktops};
 use sky_panel::dbus::windowmemory::{self, Client, Event};
 use zbus::blocking::connection::Builder;
-use zbus::blocking::Connection;
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::message::Type;
 use zbus::zvariant::Value;
 
 struct Item {
@@ -71,12 +72,16 @@ impl FakeHelper {
     fn set(&self, text: &str) {
         let iface = self.conn.object_server().interface::<_, Item>(windowmemory::DESKTOPS_PATH).unwrap();
         iface.get_mut().json = text.to_string();
-        let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
-        changed.insert("Json", Value::from(text));
-        self.conn
-            .emit_signal(None::<&str>, windowmemory::DESKTOPS_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", &(windowmemory::ITEM_IFACE, changed, Vec::<&str>::new()))
-            .unwrap();
+        signal_json(&self.conn, text);
     }
+}
+
+/// `PropertiesChanged` of the desktops with the value `text`, sent on the helper's connection.
+fn signal_json(conn: &Connection, text: &str) {
+    let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
+    changed.insert("Json", Value::from(text));
+    conn.emit_signal(None::<&str>, windowmemory::DESKTOPS_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", &(windowmemory::ITEM_IFACE, changed, Vec::<&str>::new()))
+        .unwrap();
 }
 
 fn worker(d: &TestBus) -> (Client, Receiver<Event>) {
@@ -215,4 +220,40 @@ fn a_get_reply_is_never_overtaken_by_an_older_signal() {
         }
     }
     assert_eq!(last, r#"{"current":{"A":5}}"#, "the last value set (n = 100 -> 100 % 6 + 1 = 5)");
+}
+
+/// A service reads the value of a `Get` at one moment and sends the reply at a later one; a change made in between is signalled before
+/// the reply leaves. The helper here is made by hand, without zbus's object server (nothing answers a call but this test), so that this
+/// order is certain: at the worker's `Get` one connection sends the signal of the newer value, the reply with the older one, and the
+/// signal of a last value that ends the reading.
+#[test]
+fn a_get_reply_older_than_a_signal_sent_before_it_is_not_shown() {
+    const OLD: &str = r#"{"current":{"A":1}}"#;
+    const NEW: &str = r#"{"current":{"A":2}}"#;
+    const MARK: &str = r#"{"current":{"A":3}}"#;
+    let d = TestBus::start();
+    let conn = Builder::address(d.address()).unwrap().name(windowmemory::NAME).unwrap().build().expect("helper");
+    // before the worker starts: the iterator sees only what comes after it was made
+    let calls = MessageIterator::from(&conn);
+    let answering = std::thread::spawn(move || {
+        for msg in calls {
+            let msg = msg.expect("a message of the helper's connection");
+            let header = msg.header();
+            if header.message_type() == Type::MethodCall && header.member().is_some_and(|m| m.as_str() == "Get") {
+                signal_json(&conn, NEW);
+                conn.reply(&header, &Value::from(OLD)).expect("the reply to the Get");
+                signal_json(&conn, MARK);
+                // the connection goes back to the test, which keeps the name owned until it has read everything
+                return conn;
+            }
+        }
+        panic!("the helper's connection ended before the worker's Get");
+    });
+    let (_client, rx) = worker(&d);
+    let mut shown = Vec::new();
+    while shown.last().is_none_or(|t| t != MARK) {
+        shown.push(next_desktops(&rx, "the values up to the mark"));
+    }
+    assert_eq!(shown, [NEW, MARK], "the reply's value is older than the one shown before it");
+    drop(answering.join().expect("the answering thread"));
 }

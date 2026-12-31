@@ -15,9 +15,11 @@
 //! the drop-target frames of `Drag(true)`).
 //!
 //! One worker thread owns one blocking connection and reads ONE ordered stream (the design of `dbus::genmon_state`: signals, owner
-//! changes and the replies to its own calls in bus order, so a `Get` reply never overtakes a newer signal). It sleeps in `recv`; nothing
-//! in it is a timer. The clicks are sent from the loop thread over a clone of the same connection (a plain send: no waiting for the reply,
-//! which the worker reads in its stream).
+//! changes and the replies to its own calls in bus order). The bus order alone does not make the last value read the newest one: the
+//! helper reads the value of a `Get` at one moment and sends the reply at a later one, and a change made in between is signalled before
+//! the reply leaves. So a `Get` reply is shown only when no value came by signal since that `Get` was sent; otherwise it is dropped.
+//! The worker sleeps in `recv`; nothing in it is a timer. The clicks are sent from the loop thread over a clone of the same connection
+//! (a plain send: no waiting for the reply, which the worker reads in its stream).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -55,7 +57,18 @@ pub type Emit = Box<dyn Fn(Event) + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
     HasOwner,
-    Get,
+    /// `signalled`: how many values had come by signal when this `Get` was sent (`Worker::signalled`)
+    Get { signalled: u64 },
+}
+
+impl Pending {
+    /// The call's name in the log.
+    fn name(self) -> &'static str {
+        match self {
+            Pending::HasOwner => "HasOwner",
+            Pending::Get { .. } => "Get",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -206,6 +219,8 @@ struct Worker<'a> {
     conn: Connection,
     shared: &'a Shared,
     pending: HashMap<NonZeroU32, Pending>,
+    /// values of the desktops that came by signal in this session
+    signalled: u64,
     emit: &'a dyn Fn(Event),
 }
 
@@ -219,7 +234,7 @@ impl Worker<'_> {
 
     /// `Get` of the desktops: starts the helper by activation when nobody owns the name (the QML's `Get` did the same).
     fn get_desktops(&mut self) -> zbus::Result<()> {
-        self.ask(Pending::Get, NAME, DESKTOPS_PATH, "org.freedesktop.DBus.Properties", "Get", &(ITEM_IFACE, "Json"))
+        self.ask(Pending::Get { signalled: self.signalled }, NAME, DESKTOPS_PATH, "org.freedesktop.DBus.Properties", "Get", &(ITEM_IFACE, "Json"))
     }
 
     fn reply(&mut self, msg: &Message) -> zbus::Result<()> {
@@ -238,7 +253,7 @@ impl Worker<'_> {
         let Some(what) = self.pending.remove(&serial) else { return Ok(()) };
         if failed {
             // e.g. no helper could be started; the PropertiesChanged that follows a later start carries the value
-            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &error)]);
+            log::warn("dbus-call-failed", &[("what", what.name()), ("error", &error)]);
             return Ok(());
         }
         match what {
@@ -248,8 +263,12 @@ impl Worker<'_> {
                     (self.emit)(Event::Owner(has));
                 }
             }
-            Pending::Get => {
-                if let Some(text) = variant_string(msg) {
+            Pending::Get { signalled } => {
+                // A value that came by signal after this `Get` was sent is at least as new as the reply: the helper read the reply's
+                // value before that change, or after it (the same value, or a newer one whose own signal follows). The reply is dropped.
+                if signalled == self.signalled
+                    && let Some(text) = variant_string(msg)
+                {
                     (self.emit)(Event::Desktops(text));
                 }
             }
@@ -284,6 +303,7 @@ impl Worker<'_> {
                 if iface == ITEM_IFACE
                     && let Some(Ok(text)) = changed.get("Json").map(|v| String::try_from(v.clone()))
                 {
+                    self.signalled += 1;
                     (self.emit)(Event::Desktops(text));
                 }
             }
@@ -305,7 +325,7 @@ fn run(conn: Connection, live: &super::Live, shared: &Shared, emit: &dyn Fn(Even
     let messages = live.messages(&conn);
     // clicks may go from now on (replies come back through `messages`)
     shared.connected(conn.clone());
-    let mut w = Worker { conn, shared, pending: HashMap::new(), emit };
+    let mut w = Worker { conn, shared, pending: HashMap::new(), signalled: 0, emit };
     // the start state, like the QML's `Get` at load: it also starts the helper when nobody owns the name
     if let Err(e) = w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(NAME,)) {
         log::warn("dbus-call-failed", &[("what", "HasOwner"), ("error", &e.to_string())]);
