@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, MutexGuard};
 
 /// How long a test waits for an event before it fails; never the thing waited for.
@@ -41,6 +41,8 @@ struct Fake {
     /// The event of every change of `asked`.
     asked_more: Condvar,
     fail_next_subscription: std::sync::atomic::AtomicBool,
+    /// The connection is lost: every later `subscribe` and `read` is refused at once.
+    dead: std::sync::atomic::AtomicBool,
     hold_power: Mutex<Option<mpsc::Receiver<()>>>,
     hold_pair: Mutex<Option<mpsc::Receiver<()>>>,
     actions: Mutex<Vec<BtAction>>,
@@ -52,7 +54,7 @@ struct Fake {
 
 impl Fake {
     fn new(data: BtData) -> Arc<Fake> {
-        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), asked: Mutex::new(Asked::default()), asked_more: Condvar::new(), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), acted: Condvar::new(), fail: Mutex::new(None) })
+        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), asked: Mutex::new(Asked::default()), asked_more: Condvar::new(), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), dead: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), acted: Condvar::new(), fail: Mutex::new(None) })
     }
     fn actions(&self) -> Vec<BtAction> {
         self.actions.lock().unwrap().clone()
@@ -88,6 +90,12 @@ impl Fake {
     fn end_subscription(&self) {
         self.take_subscription().end.send(()).unwrap();
     }
+    /// Lose the connection, as a closed bus connection is lost: the worker's subscription ends, and nothing more is answered.
+    fn die(&self) {
+        let live = self.take_subscription();
+        self.dead.store(true, Ordering::SeqCst);
+        live.end.send(()).unwrap();
+    }
     /// The sender of the worker's subscription, the one it has or is about to make.
     fn events(&self) -> mpsc::Sender<BtEvent> {
         self.wait_asked("subscription to signal", |asked| asked.live.is_some()).live.as_ref().unwrap().events.clone()
@@ -105,6 +113,7 @@ impl BtBus for Fake {
     fn read(&self) -> Result<BtData, String> {
         self.asked.lock().unwrap().reads += 1;
         self.asked_more.notify_all();
+        if self.dead.load(Ordering::SeqCst) { return Err("connection closed".into()); }
         if let Some(error) = self.read_error.lock().unwrap().clone() { return Err(error); }
         Ok(self.data.lock().unwrap().clone())
     }
@@ -122,7 +131,7 @@ impl BtBus for Fake {
         failed.map_or(Ok(()), Err)
     }
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
-        let refused = self.fail_next_subscription.swap(false, Ordering::SeqCst);
+        let refused = self.fail_next_subscription.swap(false, Ordering::SeqCst) || self.dead.load(Ordering::SeqCst);
         let (end, ended) = mpsc::channel();
         let mut asked = self.asked.lock().unwrap();
         asked.subscriptions += 1;
@@ -287,6 +296,53 @@ fn start_service_with_no_subscription_alive_brings_the_next_one() {
     fake.change(heard);
     wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Heard"));
     assert_eq!(fake.subscriptions(), 3);
+}
+
+/// The menu of a model that is handed one connection after another, and the count of the connections it asked for. With none left the
+/// connection fails.
+fn open_connecting(fakes: &[&Arc<Fake>]) -> (Menu, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let published = Arc::new(Published::default());
+    let count = Arc::clone(&asked);
+    let mut buses = fakes.iter().map(|fake| Arc::clone(fake)).collect::<Vec<_>>().into_iter();
+    let connect = move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        buses.next().map(|bus| bus as Arc<dyn BtBus>).ok_or_else(|| "no system bus".to_string())
+    };
+    let menu = Menu { handle: BtHandle::connecting(connect, Box::new(published.wake())), published };
+    menu.set_visible(true);
+    (menu, asked)
+}
+
+/// A subscription ends when its connection is lost, and on a lost connection every later subscription and read fails: the menu stayed
+/// unavailable at this and every later opening, for as long as the panel lived.
+#[test]
+fn a_lost_connection_is_made_again_and_the_menu_shows_devices() {
+    let lost = Fake::new(fixture());
+    let next = Fake::new(BtData { devices: vec![device("Speaker", true, false)], ..fixture() });
+    let (menu, connections) = open_connecting(&[&lost, &next]);
+    wait_for(&menu, |snapshot| snapshot.devices.len() == 4);
+    lost.die();
+    wait_for(&menu, |snapshot| snapshot.devices.iter().any(|d| d.name == "Speaker"));
+    let mut heard = fixture();
+    heard.devices = vec![device("Speaker", true, false), device("Heard", true, false)];
+    next.change(heard);
+    wait_for(&menu, |snapshot| snapshot.devices.iter().any(|d| d.name == "Heard"));
+    assert_eq!((lost.subscriptions(), next.subscriptions()), (1, 1), "a lost connection is asked for nothing more");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}
+
+/// A connection that cannot be made again ends the model as a failed first one does: nothing is shown, and the owner is woken to a
+/// handle that says it is gone.
+#[test]
+fn a_connection_that_cannot_be_made_again_ends_the_model() {
+    let lost = Fake::new(fixture());
+    let (menu, connections) = open_connecting(&[&lost]);
+    wait_for(&menu, |snapshot| !snapshot.devices.is_empty());
+    lost.die();
+    wait_for(&menu, |_| menu.is_gone());
+    assert_eq!(menu.snapshot(), BtSnapshot::default());
+    assert_eq!((lost.subscriptions(), connections.load(Ordering::SeqCst)), (1, 2));
 }
 
 #[test]
@@ -673,6 +729,8 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
     let (tx, _rx) = mpsc::channel();
     let mut worker = Worker {
         bus: fake.clone(),
+        connect: Box::new(|| Err("no further connection".into())),
+        gone: Arc::default(),
         tx,
         latest: Arc::new(Mutex::new(BtSnapshot::default())),
         wake: Box::new(|| {}),
@@ -711,7 +769,7 @@ fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
     let handle = BtHandle::connecting(
         move || {
             gate.recv().map_err(|e| e.to_string())?;
-            Ok(bus as Arc<dyn BtBus>)
+            Ok(bus.clone() as Arc<dyn BtBus>)
         },
         Box::new(published.wake()),
     );

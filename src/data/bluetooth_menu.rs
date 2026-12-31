@@ -4,7 +4,8 @@
 //! come back on its own), and the pairing agent whose questions are answered in the menu.
 //!
 //! As the Wi-Fi model: its own thread, BlueZ read only while the menu is open and once per burst of signals, every call on
-//! a thread of its own, the bus behind a trait so the tests drive a fake BlueZ.
+//! a thread of its own, the bus behind a trait so the tests drive a fake BlueZ. A subscription to the signals lives as long as its bus
+//! connection: the one after it is made on a new connection.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -194,7 +195,8 @@ pub enum BtCommand {
 pub struct BtHandle {
     tx: mpsc::Sender<Message>,
     latest: Arc<Mutex<BtSnapshot>>,
-    /// The model's thread could not connect to its bus and has ended; the owner makes a new handle when it wants another try.
+    /// The model's thread could not connect to its bus, at its start or after a connection was lost, and has ended; the owner makes a
+    /// new handle when it wants another try.
     gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -222,30 +224,28 @@ enum Did {
 
 impl BtHandle {
     pub fn new(bus: Arc<dyn BtBus>, wake: Box<dyn Fn() + Send>) -> BtHandle {
-        Self::connecting(move || Ok(bus), wake)
+        Self::connecting(move || Ok(Arc::clone(&bus)), wake)
     }
 
     /// Start the model on its own thread, which makes the bus connection first thing: the caller (the Wayland thread) never waits
-    /// for a socket or a handshake. Until the bus is there the snapshot is the empty one and commands wait in the queue; a
-    /// connection that fails is logged, the owner is woken, the thread ends and [`Self::is_gone`] tells the owner it may start
-    /// another handle.
-    pub fn connecting(connect: impl FnOnce() -> Result<Arc<dyn BtBus>, String> + Send + 'static, wake: Box<dyn Fn() + Send>) -> BtHandle {
+    /// for a socket or a handshake. Until the bus is there the snapshot is the empty one and commands wait in the queue. `connect` is
+    /// called again, on the same thread, for every later subscription: the one before has ended because its connection was lost.
+    /// While that connection is made the snapshot stays as it was and commands wait. A connection that fails, the first or a later
+    /// one, is logged, the snapshot is the empty one, the owner is woken, the thread ends and [`Self::is_gone`] tells the owner it may
+    /// start another handle.
+    pub fn connecting(mut connect: impl FnMut() -> Result<Arc<dyn BtBus>, String> + Send + 'static, wake: Box<dyn Fn() + Send>) -> BtHandle {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(BtSnapshot::default()));
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscription: 0, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
-            Err(error) => {
-                crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
-                worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
-                wake();
-            }
+            Ok(bus) => Worker { bus, connect: Box::new(connect), gone: worker_gone, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscription: 0, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
+            Err(error) => bus_failed(&error, &worker_latest, &worker_gone, &*wake),
         });
         BtHandle { tx, latest, gone }
     }
 
-    /// The bus could not be connected: this handle will never answer.
+    /// The bus could not be connected, at the start or after a connection was lost: this handle will never answer again.
     pub fn is_gone(&self) -> bool {
         self.gone.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -263,8 +263,23 @@ impl BtHandle {
     }
 }
 
+/// The way to a bus connection.
+type Connect = Box<dyn FnMut() -> Result<Arc<dyn BtBus>, String> + Send>;
+
+/// There is no bus connection and the model ends: the owner is woken when the snapshot is the empty one and the handle says it is gone.
+fn bus_failed(error: &str, latest: &Mutex<BtSnapshot>, gone: &std::sync::atomic::AtomicBool, wake: &dyn Fn()) {
+    crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", error)]);
+    *latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = BtSnapshot::default();
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    wake();
+}
+
 struct Worker {
+    /// The connection of the newest subscription: reads and new actions go through it.
     bus: Arc<dyn BtBus>,
+    connect: Connect,
+    /// [`BtHandle::is_gone`]: set when a later connection fails, and [`Self::run`] ends.
+    gone: Arc<std::sync::atomic::AtomicBool>,
     tx: mpsc::Sender<Message>,
     latest: Arc<Mutex<BtSnapshot>>,
     wake: Box<dyn Fn() + Send>,
@@ -308,7 +323,8 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            while let Ok(message) = rx.try_recv() { self.handle(message); }
+            while !self.is_gone() && let Ok(message) = rx.try_recv() { self.handle(message); }
+            if self.is_gone() { return; }
             if self.scan_until.is_some_and(|until| Instant::now() >= until) { self.stop_scan(); }
             // what is shown is listened to: with no subscription alive nothing is read, and the read is made when the next one comes
             if self.changed && self.visible && self.subscriber_active { self.read(); }
@@ -316,7 +332,20 @@ impl Worker {
         }
     }
 
+    fn is_gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The first subscription is made on the connection of the model's start, each later one on a connection of its own: the one before
+    /// has ended because its connection was lost, and nothing can be asked through that one any more.
     fn start_subscriber(&mut self) {
+        if self.subscription > 0 {
+            match (self.connect)() {
+                // the old connection is not closed here: an action in flight may still hold it, and a dead one ends its own threads
+                Ok(bus) => self.bus = bus,
+                Err(error) => return bus_failed(&error, &self.latest, &self.gone, &*self.wake),
+            }
+        }
         self.subscription += 1;
         self.subscriber_active = true;
         let number = self.subscription;
