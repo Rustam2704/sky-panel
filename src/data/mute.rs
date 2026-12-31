@@ -96,14 +96,15 @@ impl Machine {
         if !effects.contains(&Effect::SetMute { kind, index, muted: false }) { self.command(kind, index, false, &mut effects); }
         (effects, Some(Pressed { muted: false, percent }))
     }
+    /// Without a default device there is nothing to mute, and the mode is not switched on, as with the key ([`Machine::press`]);
+    /// switching it off needs none.
     pub fn set(&mut self, kind: Kind, on: bool, default_index: Option<u32>) -> Vec<Effect> {
-        if on { self.change_mode(kind, true) } else {
-            let mut effects = self.change_mode(kind, false);
-            if let Some(index) = default_index.filter(|i| self.devices[kind.slot()].get(i).is_some_and(Known::muted)) {
-                self.command(kind, index, false, &mut effects);
-            }
-            effects
+        if on { return if default_index.is_some() { self.change_mode(kind, true) } else { Vec::new() }; }
+        let mut effects = self.change_mode(kind, false);
+        if let Some(index) = default_index.filter(|i| self.devices[kind.slot()].get(i).is_some_and(Known::muted)) {
+            self.command(kind, index, false, &mut effects);
         }
+        effects
     }
 }
 
@@ -356,6 +357,18 @@ mod tests {
             m.device(kind, 1, dev("other", 0, false, 65536));
             assert!(m.set(kind, true, Some(1)).contains(&Effect::SetMute { kind, index: 1, muted: true }));
         }
+    }
+    #[test]
+    fn without_a_default_device_the_mode_is_not_switched_on_but_can_be_switched_off() {
+        let mut m = Machine::default();
+        m.device(Kind::Output, 1, dev("speaker", 0, false, 65536));
+        assert_eq!(m.set(Kind::Microphone, true, None), []);
+        assert!(!m.microphone.on);
+        assert_eq!(m.device(Kind::Microphone, 7, dev("headset", 0, false, 65536)), [], "the next microphone is not muted");
+        assert!(m.set(Kind::Output, true, Some(1)).contains(&Effect::SetMute { kind: Kind::Output, index: 1, muted: true }));
+        assert!(m.output.on);
+        assert!(m.set(Kind::Output, false, None).contains(&Effect::SetMute { kind: Kind::Output, index: 1, muted: false }));
+        assert!(!m.output.on);
     }
     #[test]
     fn two_quick_presses_follow_the_issued_mute() {
