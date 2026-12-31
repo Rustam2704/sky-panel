@@ -144,13 +144,19 @@ fn bluetooth_read_error_clears_old_devices_and_reports_error() {
 fn ended_bluetooth_subscriber_restarts_then_retries_after_reopen() {
     let (fake, handle) = open(fixture());
     wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    // the restart reads by itself: a device stored with no signal shows that this read is published, before the next change
+    let mut restarted = fixture();
+    restarted.devices.push(device("Restarted", true, false));
+    *fake.data.lock().unwrap() = restarted;
     fake.end_subscription();
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Restarted"));
     fake.wait_subscriptions(2);
     assert_eq!(fake.subscriptions(), 2);
-    let reads = fake.reads();
-    fake.change(fixture());
-    fake.wait_reads_above(reads);
-    assert!(fake.reads() > reads);
+    // a device of its own: with the restart's read behind, only the signal of the second subscription brings it
+    let mut heard = fixture();
+    heard.devices.push(device("Heard", true, false));
+    fake.change(heard);
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Heard"));
     fake.fail_next_subscription.store(true, Ordering::SeqCst);
     fake.end_subscription();
     wait_for(&handle, |snapshot| !snapshot.available);
