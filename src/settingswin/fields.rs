@@ -326,7 +326,7 @@ impl Gui<'_> {
         }
         // a question over the window owns the keys and the pointer, so the list under it goes away
         let left = combo_lost_focus(self.st.combo_open, cid, self.st.focus, arrow_id)
-            && !self.st.captures.iter().any(|c| c.contains(self.st.pointer));
+            && !self.st.captures.iter().any(|c| c.contains(self.pointer_in_window()));
         if left || (self.blocked && self.st.combo_open == Some(cid)) {
             self.st.combo_open = None;
         }
@@ -353,7 +353,7 @@ impl Gui<'_> {
                 if let Some(Ev::Down(..)) = self.ev
                     && hit_list
                 {
-                    let y = self.st.pointer.1 - list.y - 1.0 + off;
+                    let y = self.pointer_in_window().1 - list.y - 1.0 + off;
                     let i = (y / row_h).floor();
                     if i >= 0.0 && (i as usize) < shown.len() {
                         self.st.combo_press = Some((cid, i as usize));
@@ -363,7 +363,7 @@ impl Gui<'_> {
                 if let Some((_, pressed)) = released
                     && hit_list
                 {
-                    let y = self.st.pointer.1 - list.y - 1.0 + off;
+                    let y = self.pointer_in_window().1 - list.y - 1.0 + off;
                     let i = (y / row_h).floor();
                     if i >= 0.0 && i as usize == pressed && pressed < shown.len() {
                         chosen = Some(shown[pressed].clone());
@@ -542,6 +542,11 @@ mod tests {
     }
 
     fn combo_pass(st: &mut GuiState, text: &mut String, ev: Option<Ev>) -> super::FieldOut {
+        combo_pass_in(None, st, text, ev)
+    }
+
+    /// `moved`: the combo stands in a layer over the whole window that is moved down by so much.
+    fn combo_pass_in(moved: Option<f64>, st: &mut GuiState, text: &mut String, ev: Option<Ev>) -> super::FieldOut {
         const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
         let env = |k: &str| std::env::var(k).ok();
         let session = crate::data::sessionconfig::SessionConfig::read(&env);
@@ -549,7 +554,11 @@ mod tests {
         let pal = Pal::from_theme(THEME);
         let mut pm = Pixmap::new(240, 140).expect("pixmap");
         let mut g = Gui::new(&mut ui, &mut pm, st, &pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: true });
-        let out = g.combo("choice", Rect::new(10.0, 10.0, 200.0, 34.0), text, &["Alpha".into(), "Beta".into()], true);
+        let mut combo = |g: &mut Gui| g.combo("choice", Rect::new(10.0, 10.0, 200.0, 34.0), text, &["Alpha".into(), "Beta".into()], true);
+        let out = match moved {
+            Some(dy) => g.layer(1, Rect::new(0.0, 0.0, 240.0, 140.0), (0.0, dy), 1.0, combo),
+            None => combo(&mut g),
+        };
         g.finish();
         out
     }
@@ -598,6 +607,42 @@ mod tests {
         let up = combo_pass(&mut st, &mut text, Some(Ev::Up(30.0, 50.0)));
         assert!(!up.finished && !up.changed);
         assert_eq!(text, "");
+    }
+
+    const MOVED: f64 = 26.0;
+
+    /// The combo in a layer moved down by a row, its list opened by the arrow where the layer shows it. The list is drawn over
+    /// everything and no layer moves it: its rows are at 46..72 and 72..98 of the window.
+    fn open_combo_in_a_moved_layer() -> (GuiState, String) {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        combo_pass_in(Some(MOVED), &mut st, &mut text, Some(Ev::Down(195.0, 25.0 + MOVED)));
+        combo_pass_in(Some(MOVED), &mut st, &mut text, Some(Ev::Up(195.0, 25.0 + MOVED)));
+        assert!(st.combo_open.is_some());
+        (st, text)
+    }
+
+    #[test]
+    fn a_combo_in_a_moved_layer_takes_the_row_under_the_pointer() {
+        for (y, row) in [(50.0, "Alpha"), (85.0, "Beta")] {
+            let (mut st, mut text) = open_combo_in_a_moved_layer();
+            combo_pass_in(Some(MOVED), &mut st, &mut text, Some(Ev::Down(30.0, y)));
+            let up = combo_pass_in(Some(MOVED), &mut st, &mut text, Some(Ev::Up(30.0, y)));
+            assert_eq!(text, row, "pressed and released at y = {y}");
+            assert!(up.finished && up.changed);
+            assert!(st.combo_open.is_none());
+        }
+    }
+
+    #[test]
+    fn a_combo_in_a_moved_layer_that_lost_the_focus_keeps_its_list_only_under_the_pointer() {
+        for (y, stays) in [(50.0, true), (110.0, false)] {
+            let (mut st, mut text) = open_combo_in_a_moved_layer();
+            combo_pass_in(Some(MOVED), &mut st, &mut text, Some(Ev::Move(30.0, y)));
+            assert!(st.combo_open.is_some(), "y = {y}: the combo has the focus");
+            st.focus = None;
+            combo_pass_in(Some(MOVED), &mut st, &mut text, None);
+            assert_eq!(st.combo_open.is_some(), stays, "the pointer is at y = {y}, the list at 45..99");
+        }
     }
 
     /// A pass of a window with a question over it, as the settings window draws one: the page with its combo is blocked, then the

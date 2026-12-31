@@ -725,7 +725,7 @@ impl<'a> Gui<'a> {
     }
 
     /// The pointer in window coordinates, inside a [`layer`](Self::layer) too.
-    fn pointer_in_window(&self) -> (f64, f64) {
+    pub(super) fn pointer_in_window(&self) -> (f64, f64) {
         self.window_pointer.unwrap_or(self.st.pointer)
     }
 
