@@ -1,24 +1,32 @@
 //! The left click on the Telegram indicator, whatever other windows Telegram has open: the translation of
 //! `desktop-hosts/spectre/bin/sky-telegram-toggle` (plan SMALL-P 4, task T-TG), now code of the panel (the dock was its only caller).
 //!
-//! A one-shot KWin script ([`super::kwin_oneshot`]) shows and focuses Telegram's main window, the one with the chats (KWin switches to its
-//! desktop), minimises it when it is the active one, and reports `none` / `shown` / `hid` back over D-Bus to `Report(s)` of
-//! `/org/sky/TelegramToggle` (`org.sky.TelegramToggle`) on the connection that loaded it. `none`, or no report, makes the panel start
-//! Telegram (a running client whose main window is closed to the tray shows it on the second start).
+//! A one-shot KWin script ([`super::kwin_oneshot`]) shows and focuses Telegram's window with the chats (KWin switches to its desktop),
+//! minimises it when it is the active one, and reports `none` / `shown` / `hid` back over D-Bus to `Report(s)` of `/org/sky/TelegramToggle`
+//! (`org.sky.TelegramToggle`) on the connection that loaded it. `none`, or no report, makes the panel start Telegram: a second start of a
+//! running client activates its active primary window, also one closed to the tray, and never hides it (tdesktop `core/sandbox.cpp:836-839`).
 //!
-//! Which window is the main one: the Telegram window whose title starts with «Telegram», else the Telegram window that is kept out of the
-//! task list (`skipTaskbar`, set by the desktop's KWin script `sky-windows`; by the same mark the dock leaves the window out of the
-//! indicator's rows). Neither found is `none`, and Telegram itself brings its main window. The title alone is not enough: with a chat open
-//! it is the chat's name, and a call window is titled with the other person's name, so the two can be equal; the app id is the same for all
-//! of them. The place in KWin's list is no reason to take a window: a main window closed to the tray is not in the list at all, and shown
-//! again it is a new window at the end, behind a call that is still open.
+//! Which window has the chats is told by its title. The candidates are the normal windows of Telegram titled in one of the two forms
+//! Telegram gives to a window with chats (tdesktop `window/main_window.cpp`, the title function):
+//! - `Telegram`, or `Telegram (N)` with the unread count: no chat is open, the chat's name is hidden, or the program is locked;
+//! - a text that begins, after an optional `(k) `, with a direction mark (U+200E, in a right-to-left interface U+200F) and U+2068: the name
+//!   of the open chat or of the account, which Telegram wraps in U+200E U+2068 … U+2069 (lib_ui `wrap_rtl`).
 //!
-//! Known limits of the rule:
-//! - Telegram sits in its tray with no window and a call comes in: the call is Telegram's first window, `sky-windows` marks it as the main
-//!   one, and the toggle takes the call. The wrong mark is made there; the panel has nothing to tell it by.
-//! - A main window without the mark is known by its title only: with a chat open the click starts Telegram, which shows the window, and
-//!   never hides it. That is any desktop that sets no such mark, and also a main window shown again from the tray while a call was open
-//!   (`sky-windows` marks a window only when Telegram has no other).
+//! Its other windows have bare titles: a call the person's name (`calls/calls_panel.cpp:287`), a group call the group's name or «Group
+//! Call», the viewer «Media viewer». One candidate is the window of the click. None, or more than one, is `none`: nothing is touched and
+//! Telegram itself brings its main window. No window is taken for its place in KWin's list.
+//!
+//! The mark «not in the task list» (`skipTaskbar`) is not read, because it does not tell the chats: a desktop without the KWin script
+//! `sky-windows` has no such mark, and one given to Telegram's first window is on the call when that comes in while Telegram sits in the
+//! tray, and is missing on a main window shown again during a call. The two patterns of the title are a contract with that script (the
+//! desktop's entry GB-78): they are changed there and here together.
+//!
+//! The limits that remain:
+//! - A chat opened in its own window and the window of a second account are titled as the main window is. With one of them open beside the
+//!   main window there is more than one candidate, and the click only shows the chats and never hides them. Open alone, with the main
+//!   window closed to the tray, it is the one candidate, and the click shows and hides it.
+//! - The click does not take a call, also when the call is Telegram's only window: it starts Telegram, which shows the main window. (The
+//!   exception is a person whose name itself reads as a title of the chats, as «Telegram» does.)
 //!
 //! The run is one short thread with its own blocking session connection ([`spawn`]): the unique name the script reports to belongs to
 //! this run, as it belonged to the original's process. The wait for the report is the original's 4 s (`GLib.timeout_add_seconds(4,
@@ -40,16 +48,17 @@ pub const REPORT_WAIT: Duration = Duration::from_secs(4);
 /// The program started on `none` or no answer (line 72).
 pub const TELEGRAM: &str = "Telegram";
 
-/// `SCRIPT` (lines 14-24), `%(name)s` = the unique name of the connection that loaded it. One line differs from the original since
-/// 30.12.2026, the choice of `main`: the original fell back to the first Telegram window of the list (`|| list[0]`), which is the call when
-/// the main window is closed to the tray or was opened after it, so the click minimised and restored the call and never reached the chats.
-/// Now the fallback is the window out of the task list, and without one the state stays `none`.
+/// `SCRIPT` (lines 14-24), `%(name)s` = the unique name of the connection that loaded it. The choice of the window is not the original's,
+/// which took the first window titled `Telegram…`, else the first Telegram window of the list: the only window with a title of the chats is
+/// taken, else none (the rule and its reasons are in the module's doc). The string is raw: JavaScript reads the `\u` escapes of the
+/// patterns.
 const SCRIPT: &str = r#"
 const wanted = /telegram/i;
 const list = workspace.windowList().filter(w => w.normalWindow && wanted.test(w.resourceClass + " " + w.resourceName + " " + w.desktopFileName));
-const main = list.find(w => /^Telegram/.test(w.caption)) || list.find(w => w.skipTaskbar);
+const chats = list.filter(w => /^Telegram( \(\d+\))?$/.test(w.caption) || /^(\(\d+\) )?[\u200E\u200F]\u2068/.test(w.caption));
 let state = "none";
-if (main) {
+if (chats.length === 1) {
+    const main = chats[0];
     if (main.active) { main.minimized = true; state = "hid"; }
     else { main.minimized = false; workspace.activeWindow = main; state = "shown"; }
 }
@@ -63,7 +72,7 @@ pub enum Toggled {
     Shown,
     /// the active window was minimised
     Hid,
-    /// the script found no main window
+    /// the script found no window with a title of the chats, or more than one, and touched nothing
     None,
     /// no report within the wait, or a KWin call failed (`result` has no state, line 62)
     NoAnswer,
@@ -280,21 +289,115 @@ mod tests {
         assert!(s.starts_with("\nconst wanted = /telegram/i;\n"));
         assert!(s.ends_with("callDBus(\":1.42\", \"/org/sky/TelegramToggle\", \"org.sky.TelegramToggle\", \"Report\", state);\n"));
         assert!(!s.contains("%(name)s"));
-        assert!(s.contains(MAIN_WINDOW_RULE), "{s}");
-        assert_eq!(s.lines().count(), 10);
     }
 
-    /// The line of the script that picks the window: by the title, else by the mark «out of the task list».
-    const MAIN_WINDOW_RULE: &str = "\nconst main = list.find(w => /^Telegram/.test(w.caption)) || list.find(w => w.skipTaskbar);\n";
+    // ---- the choice of the window: the script itself, run in node with a list of windows in place of KWin's
 
-    /// A call window alone in the list must come out as `none`: its place in the list says nothing about what it is. The text of the
-    /// rule is what is checked here, `cargo test` has no KWin to run it in.
+    /// A window as the script sees it.
+    struct Win {
+        class: &'static str,
+        name: &'static str,
+        desktop_file: &'static str,
+        caption: &'static str,
+        normal: bool,
+        skip_taskbar: bool,
+        active: bool,
+        minimized: bool,
+    }
+
+    /// A window of Telegram with this title: a normal one, in the task list, neither active nor minimised.
+    fn telegram(caption: &'static str) -> Win {
+        Win { class: "org.telegram.desktop", name: "Telegram", desktop_file: "org.telegram.desktop", caption, normal: true, skip_taskbar: false, active: false, minimized: false }
+    }
+
+    /// What the script did with `wins` in KWin's list: every `callDBus` with its arguments, the windows it activated (by their place in
+    /// the list), and whether each window is minimised afterwards.
+    fn run_in_node(wins: &[Win]) -> String {
+        // the `Debug` form of a Rust string is a JavaScript string too (`\u{200e}`)
+        let list: String = wins
+            .iter()
+            .enumerate()
+            .map(|(id, w)| {
+                format!(
+                    "{{ id: {id}, resourceClass: {:?}, resourceName: {:?}, desktopFileName: {:?}, caption: {:?}, normalWindow: {}, skipTaskbar: {}, active: {}, minimized: {} }},\n",
+                    w.class, w.name, w.desktop_file, w.caption, w.normal, w.skip_taskbar, w.active, w.minimized
+                )
+            })
+            .collect();
+        let text = format!(
+            "const wins = [\n{list}];\n\
+             const activated = [];\n\
+             const workspace = {{ windowList: () => wins, set activeWindow(w) {{ activated.push(w.id); }} }};\n\
+             const said = [];\n\
+             function callDBus(...args) {{ said.push(args); }}\n\
+             {}\n\
+             console.log(JSON.stringify({{ said, activated, minimized: wins.map(w => w.minimized) }}));\n",
+            script(":1.42")
+        );
+        let dir = TempDir::new("node");
+        let file = dir.0.join("toggle.js");
+        std::fs::write(&file, text).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output().unwrap_or_else(|e| panic!("this test runs the script in node, and node did not start: {e}"));
+        assert!(out.status.success(), "node ended with {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_string()
+    }
+
+    /// The line of [`run_in_node`] for one report of `state` to the connection that loaded the script.
+    fn did(state: &str, activated: &[usize], minimized: &[bool]) -> String {
+        let list = |items: Vec<String>| items.join(",");
+        format!(
+            "{{\"said\":[[\":1.42\",\"{OBJECT_PATH}\",\"{IFACE}\",\"Report\",\"{state}\"]],\"activated\":[{}],\"minimized\":[{}]}}",
+            list(activated.iter().map(usize::to_string).collect()),
+            list(minimized.iter().map(bool::to_string).collect())
+        )
+    }
+
     #[test]
-    fn the_script_never_takes_a_window_by_its_place_in_the_list() {
-        let s = script(":1.42");
-        assert!(!s.contains("list[0]"), "{s}");
-        assert_eq!(s.matches("const main = ").count(), 1);
-        assert!(s.contains(MAIN_WINDOW_RULE), "{s}");
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "runs the script in node, a program of the owner's machine")]
+    fn the_script_takes_the_only_window_with_the_title_of_the_chats_and_no_other() {
+        let mut wrong = Vec::new();
+        let mut check = |row: &str, wins: &[Win], state: &str, activated: &[usize], minimized: &[bool]| {
+            let (got, wanted) = (run_in_node(wins), did(state, activated, minimized));
+            if got != wanted {
+                wrong.push(format!("row {row}\n     got {got}\n  wanted {wanted}"));
+            }
+        };
+        const CHAT: &str = "\u{200E}\u{2068}Anna\u{2069}";
+
+        let foreign = Win { class: "firefox", name: "firefox", desktop_file: "firefox", ..telegram("Telegram") };
+        check("1: another program's window titled «Telegram»", &[foreign], "none", &[], &[false]);
+
+        check("2: the main window, not active", &[telegram("Telegram")], "shown", &[0], &[false]);
+        check("3: the main window with a count, minimised", &[Win { minimized: true, ..telegram("Telegram (3)") }], "shown", &[0], &[false]);
+        check("4: the main window, active", &[Win { active: true, ..telegram("Telegram") }], "hid", &[], &[true]);
+
+        check("5: a chat is open", &[telegram(CHAT)], "shown", &[0], &[false]);
+        check("5: a chat is open, with a count", &[telegram("(2) \u{200E}\u{2068}Anna\u{2069}")], "shown", &[0], &[false]);
+        check("5: a chat is open, right to left", &[telegram("\u{200F}\u{2068}Anna\u{2069}")], "shown", &[0], &[false]);
+
+        check("6: a call alone, out of the task list", &[Win { skip_taskbar: true, ..telegram("Anna") }], "none", &[], &[false]);
+
+        let call = || Win { active: true, ..telegram("Anna") };
+        check("7: an active call before the main window with a chat open", &[call(), Win { minimized: true, ..telegram(CHAT) }], "shown", &[1], &[false, false]);
+        check("8: the active main window and a call", &[telegram("Anna"), Win { active: true, ..telegram("Telegram") }], "hid", &[], &[false, true]);
+
+        let chat_window = || telegram("\u{200E}\u{2068}Work\u{2069}");
+        check("9: the active main window and a chat in its own window", &[Win { active: true, ..telegram("Telegram") }, chat_window()], "none", &[], &[false, false]);
+        check(
+            "9: the minimised main window and an active chat in its own window",
+            &[Win { minimized: true, ..telegram("Telegram") }, Win { active: true, ..chat_window() }],
+            "none",
+            &[],
+            &[true, false],
+        );
+
+        check("10: a call with «Telegram Support» before the main window with a chat open", &[telegram("Telegram Support"), telegram(CHAT)], "shown", &[1], &[false, false]);
+        check("10: a call with «Telegram Support» alone", &[telegram("Telegram Support")], "none", &[], &[false]);
+
+        check("11: not a normal window", &[Win { normal: false, ..telegram("Telegram") }], "none", &[], &[false]);
+        check("12: the media viewer alone", &[telegram("Media viewer")], "none", &[], &[false]);
+
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]
