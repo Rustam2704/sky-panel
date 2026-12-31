@@ -973,6 +973,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
                 OtherFetch::None => {
                     let result = fetch_now(&paths, http.as_ref(), &*now, false);
                     let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
+                    // A test's order hangs on this `now()` (`tests/weather_events.rs`): it makes the lock file readable inside this call, before `arm`.
                     crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
                     if !matches!(result, Ok(Fetched::Busy)) {
                         last_attempt = t;
