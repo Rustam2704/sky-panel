@@ -289,7 +289,7 @@ pub struct TrayCtl {
     pressed_shut: Option<(String, u32, MenuParent)>,
     /// the item whose `Activate` was asked last and where it was clicked: its menu opens there if it refuses
     last_origin: Option<(String, Origin)>,
-    /// an item's picture changed (a new icon, another status) since the grid was last repainted
+    /// an item's picture changed (a new icon or overlay, another status) since the grid was last repainted
     dirty: bool,
     tokens: HashMap<u32, Then>,
     next_id: u32,
@@ -491,9 +491,12 @@ impl TrayCtl {
                     log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
                 }
                 let event = if known { TrayEvent::Changed(entry) } else { TrayEvent::Added(entry) };
-                // R-20: the open grid draws `shown_icon()`; a new icon, attention icon or status is a change on screen even though no cell moves
+                // R-20: the open grid draws `shown_icon()` with the overlay over it; a new icon, attention icon, overlay or status is a
+                // change on screen even though no cell moves
                 if self.model.entries().iter().any(|e| e.service == key)
-                    && self.items.get(&key).is_some_and(|old| old.icon != data.icon || old.attention != data.attention || old.status != data.status)
+                    && self.items.get(&key).is_some_and(|old| {
+                        old.icon != data.icon || old.attention != data.attention || old.overlay != data.overlay || old.status != data.status
+                    })
                 {
                     self.dirty = true;
                 }
@@ -1663,7 +1666,7 @@ mod tests {
         assert_eq!(acc, 0.0);
     }
 
-    // R-20: a new icon, attention icon or status of a known item marks the open grid for a repaint; an identical record does not
+    // R-20: a new icon, attention icon, overlay or status of a known item marks the open grid for a repaint; an identical record does not
     #[test]
     fn a_changed_picture_marks_the_grid_dirty_and_a_same_record_does_not() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
@@ -1688,6 +1691,13 @@ mod tests {
         d.title = "another title".into();
         t.host_event(HostEvent::Item(d));
         assert!(!t.dirty, "a title is not on the grid");
+        let mut d = data("Steam", ":1.1/SNI");
+        d.icon.name = "steam-new".into();
+        d.status = super::super::Status::NeedsAttention;
+        d.title = "another title".into();
+        d.overlay.name = "unread".into();
+        t.host_event(HostEvent::Item(d));
+        assert!(t.dirty, "NewOverlayIcon: only the badge over the icon");
     }
 
     #[test]
