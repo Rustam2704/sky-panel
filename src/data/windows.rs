@@ -713,8 +713,10 @@ impl Model {
     }
 
     /// Work out the active row: the leader of the window that has the `ACTIVE` bit. While two windows have it (the new one got its
-    /// mark before the old one lost it) the one that gained it last counts. Called at the end of every path that changes a bit, a
-    /// parent link or the set of windows; names the row whose `IsActive` is to be read again when the answer changed.
+    /// mark before the old one lost it) the one that gained it last counts. A leader that is still pending has no row: none is active
+    /// until its `initial_state`. Called at the end of every path that changes the bit of a window of the model, a parent link (a
+    /// pending window's too: [`Model::leader_of`] walks through it) or the set of windows; when the answer changed, names the window
+    /// whose `IsActive` is to be read again.
     ///
     /// Here the panel leaves the original: `waylandtasksmodel.cpp` (:604-640) corrects its `activeWindow` only when a bit changes, by
     /// the leader the window has at that moment. A leader that closed under its active dialog left no row active there, a parent
@@ -792,18 +794,19 @@ impl Model {
         if let Some(w) = self.slot(uuid) {
             w.parent = new.clone();
         }
-        if !in_model {
-            return;
-        }
-        // :691-717: the demand of a transient moves from the old leader to the new one; the window itself changes SkipTaskbar
-        if demanding {
-            for l in [old.as_ref(), new.as_ref()].into_iter().flatten() {
-                if self.window(l).is_some() {
-                    out.push(Change::WindowChanged(l.clone(), vec![Role::IsDemandingAttention]));
+        // a window that is still pending has no row to name
+        if in_model {
+            // :691-717: the demand of a transient moves from the old leader to the new one; the window itself changes SkipTaskbar
+            if demanding {
+                for l in [old.as_ref(), new.as_ref()].into_iter().flatten() {
+                    if self.window(l).is_some() {
+                        out.push(Change::WindowChanged(l.clone(), vec![Role::IsDemandingAttention]));
+                    }
                 }
             }
+            out.push(Change::WindowChanged(uuid.to_string(), vec![Role::SkipTaskbar]));
         }
-        out.push(Change::WindowChanged(uuid.to_string(), vec![Role::SkipTaskbar]));
+        // its link counts all the same: `leader_of` walks through the pending windows too
         self.refresh_active(out);
     }
 
@@ -1312,6 +1315,21 @@ mod tests {
         assert_eq!(c, vec![Change::WindowChanged("{w}".into(), vec![Role::SkipTaskbar]), active_changed("{lead}")]);
         ev(&mut m, "{w}", WindowEvent::State(0));
         assert_eq!(m.active_window(), None);
+    }
+
+    #[test]
+    fn a_link_of_a_window_that_is_still_pending_moves_the_active_row() {
+        let mut m = Model::new();
+        win(&mut m, "{lead}", "kate", 0);
+        at(&mut m, Event::Created { uuid: "{mid}".into() });
+        win(&mut m, "{dlg}", "kate", state::ACTIVE);
+        ev(&mut m, "{dlg}", WindowEvent::Parent(Some("{mid}".into())));
+        assert_eq!(m.active_window(), Some("{mid}"), "the leader has no row yet");
+        // `{mid}` has no row, so nothing but the active row is named
+        assert_eq!(ev(&mut m, "{mid}", WindowEvent::Parent(Some("{lead}".into()))), vec![active_changed("{lead}")]);
+        assert_eq!(m.active_window(), Some("{lead}"));
+        assert_eq!(ev(&mut m, "{mid}", WindowEvent::InitialState), vec![Change::WindowAdded("{mid}".into())], "the row is active already");
+        assert!(m.is_active("{lead}"));
     }
 
     #[test]
