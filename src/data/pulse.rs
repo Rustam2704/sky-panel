@@ -731,7 +731,7 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
     let mut out = Publisher { emit, last: None };
     let mut id = 0u64;
     let mut devices = 0u64;
-    // failed attempts of the current series: over at a connection and at a newly created socket file
+    // failed attempts of the current series: over at a connection and at what the watch reports (a new socket file, a directory gone)
     let mut tries = 0u32;
     while !stop.load(Ordering::SeqCst) {
         // watch BEFORE the attempt: a socket created between a failed attempt and the sleep still wakes it
@@ -887,12 +887,15 @@ impl Watcher {
         }
         let name = socket.strip_prefix(&dir).ok().and_then(|rest| rest.components().next()).map(|c| c.as_os_str().to_os_string()).unwrap_or_default();
         let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        inotify::add_watch(&ino, &dir, inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO)?;
+        let seen = inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE_SELF | inotify::WatchFlags::MOVE_SELF;
+        inotify::add_watch(&ino, &dir, seen)?;
         Ok(Watcher { ino, name })
     }
 
-    /// Sleep until the socket (or the directory leading to it) is created (`true`), the handle is dropped or `limit` has passed.
-    /// Other names created in the directory do not extend the limit.
+    /// Sleep until the socket (or the directory leading to it) is created or the watched directory itself is removed or moved away
+    /// (`true`: look again), the handle is dropped or `limit` has passed. A watch is of one directory and not of its path: once that
+    /// directory is gone nothing made at the path is seen by it, and the next look needs a new `Watcher`. Other names created in the
+    /// directory do not extend the limit.
     fn wait(&self, wake: &OwnedFd, limit: Option<Duration>) -> bool {
         let until = limit.map(|d| Instant::now() + d);
         loop {
@@ -909,11 +912,12 @@ impl Watcher {
             if fds[1].revents().contains(PollFlags::IN) {
                 return false;
             }
+            let gone = inotify::ReadFlags::IGNORED | inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF;
             let mut hit = false;
             let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
             let mut reader = inotify::Reader::new(&self.ino, &mut buf);
             while let Ok(ev) = reader.next() {
-                hit |= ev.file_name().is_some_and(|n| n.to_bytes() == self.name.as_encoded_bytes());
+                hit |= ev.events().intersects(gone) || ev.file_name().is_some_and(|n| n.to_bytes() == self.name.as_encoded_bytes());
             }
             if hit {
                 return true;
@@ -1087,5 +1091,39 @@ mod tests {
         assert_eq!(socket_path(Some("unix:/t/native"), env(&[("PULSE_SERVER", "unix:/a/b")])), Some("/t/native".into()), "the explicit one wins");
         assert_eq!(socket_path(None, env(&[("PULSE_SERVER", "tcp:host")])), None, "nothing to watch");
         assert_eq!(socket_path(None, env(&[])), None);
+    }
+
+    /// `act` while `w` waits without a limit on a thread of its own: what the wait came back with, `None` when it did not come back.
+    fn ended_by(w: Watcher, act: impl FnOnce()) -> Option<bool> {
+        let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd"));
+        let (tx, rx) = mpsc::channel();
+        let theirs = Arc::clone(&wake);
+        let sleeper = std::thread::spawn(move || {
+            let _ = tx.send(w.wait(&theirs, None));
+        });
+        act();
+        let got = rx.recv_timeout(Duration::from_secs(5)).ok();
+        if got.is_none() {
+            let _ = rustix::io::write(&*wake, &1u64.to_ne_bytes());
+        }
+        sleeper.join().expect("the waiting thread");
+        got
+    }
+
+    // A-8: the kernel ends the watch of a directory that is removed, and the watch of one that is moved away stays with the moved one
+    #[test]
+    fn the_wait_ends_when_the_watched_directory_itself_goes_away() {
+        let base = std::env::temp_dir().join(format!("skp-w-{}", std::process::id()));
+        let (dir, away) = (base.join("pulse"), base.join("away"));
+        let socket = dir.join("native");
+        let watch = || Watcher::new(&socket).expect("a watch");
+        std::fs::create_dir_all(&dir).expect("the directory");
+        let removed = ended_by(watch(), || std::fs::remove_dir(&dir).expect("rmdir"));
+        let made = ended_by(watch(), || std::fs::create_dir(&dir).expect("mkdir"));
+        let moved = ended_by(watch(), || std::fs::rename(&dir, &away).expect("rename"));
+        std::fs::remove_dir_all(&base).expect("the temp directory");
+        assert_eq!(made, Some(true), "without the directory its parent is watched, and the new directory ends the wait");
+        assert_eq!(removed, Some(true), "the directory is removed: look again");
+        assert_eq!(moved, Some(true), "the directory is moved away: look again");
     }
 }
