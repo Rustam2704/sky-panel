@@ -14,7 +14,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use sky_panel::render::icons::foreign::{self, Ask, Kind};
+use sky_panel::render::icons::foreign::{self, Ask, Kind, Waits};
 use sky_panel::render::icons::{IconThemes, icon_pixmap, load_png_scaled, rasterize_svg, rasterize_svg_fit};
 use sky_panel::render::vector::gpu::View;
 use sky_testbus::ScratchDir;
@@ -39,11 +39,11 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str) -> Bench {
-        Bench::with(name, "", LONG)
+        Bench::with(name, "", Waits::all(LONG))
     }
 
     /// `first`: shell lines run at every start, before the program itself takes the place of the shell; `$n` is the number of the start.
-    fn with(name: &str, first: &str, wait: Duration) -> Bench {
+    fn with(name: &str, first: &str, waits: Waits) -> Bench {
         let alone = alone();
         let dir = ScratchDir::new(&format!("picture-worker-{name}"));
         let program = dir.path().join("program");
@@ -51,7 +51,7 @@ impl Bench {
         fs::write(&started, "").unwrap();
         fs::write(&program, format!("#!/bin/sh\necho $$ >> '{0}'\nn=$(($(wc -l < '{0}')))\n{first}\nexec '{PROGRAM}' \"$@\"\n", started.display())).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        foreign::use_worker_within(program, wait);
+        foreign::use_worker_within(program, waits);
         Bench { dir, _alone: alone }
     }
 
@@ -253,7 +253,7 @@ fn a_worker_ended_from_outside_costs_no_picture() {
 /// What becomes of a picture whose first worker takes the question and then does `what`.
 fn after_the_first(name: &str, what: &str) -> (Option<Pixmap>, usize) {
     // `cat` of one block: the whole of a short question
-    let bench = Bench::with(name, &format!("if [ $n = 1 ]; then printf pictures >&0; dd bs=4096 count=1 of=/dev/null 2>/dev/null; {what}; fi"), LONG);
+    let bench = Bench::with(name, &format!("if [ $n = 1 ]; then printf pictures >&0; dd bs=4096 count=1 of=/dev/null 2>/dev/null; {what}; fi"), Waits::all(LONG));
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     let got = ask(Kind::SvgStretch, (16, 16), bytes.as_bytes());
     let again = ask(Kind::SvgStretch, (16, 16), bytes.as_bytes());
@@ -273,7 +273,7 @@ fn a_worker_that_ends_or_babbles_in_the_middle_is_not_the_fault_of_the_file() {
 // a busy machine: the worker is there and is not given the processor
 #[test]
 fn a_worker_that_was_given_no_time_is_ended_and_says_nothing_of_the_file() {
-    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Duration::from_secs(2));
+    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Waits::all(Duration::from_secs(2)));
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
     let first = bench.started()[0];
@@ -285,7 +285,7 @@ fn a_worker_that_was_given_no_time_is_ended_and_says_nothing_of_the_file() {
 
 #[test]
 fn a_worker_that_worked_all_the_time_and_is_late_makes_the_file_no_picture() {
-    let _bench = Bench::with("late-at-work", "if [ $n = 1 ]; then printf pictures >&0; while :; do :; done; fi", Duration::from_secs(4));
+    let _bench = Bench::with("late-at-work", "if [ $n = 1 ]; then printf pictures >&0; while :; do :; done; fi", Waits::all(Duration::from_secs(4)));
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "not tried again, though the next worker is a good one");
@@ -295,15 +295,14 @@ fn a_worker_that_worked_all_the_time_and_is_late_makes_the_file_no_picture() {
 
 #[test]
 fn a_worker_that_did_not_start_is_tried_again_later_and_draws_from_then_on() {
-    let wait = Duration::from_millis(400);
-    // the first says nothing and is ended after the wait
-    let bench = Bench::with("again", "if [ $n = 1 ]; then exec sleep 600; fi", wait);
+    // the first ends without its word: its end, not a wait, says that it did not start, and its start is written down before that
+    let bench = Bench::with("again", "if [ $n = 1 ]; then exit 0; fi", Waits::all(LONG));
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     for side in [16, 17] {
         assert!(ask(Kind::SvgStretch, (side, side), bytes.as_bytes()).is_some_and(|got| Some(got) == rasterize_svg(bytes.as_bytes(), side, side)), "drawn here");
     }
-    assert_eq!(bench.started().len(), 1, "not tried again at once");
-    std::thread::sleep(wait + Duration::from_millis(200));
+    assert_eq!(bench.started().len(), 1, "not tried again while the wait before the next try lasts");
+    foreign::waits(Waits { again: Duration::ZERO, ..Waits::all(LONG) });
     assert_eq!(bench.starts(), 2, "the next picture after the wait starts one, and it draws");
     let pid = *bench.started().last().unwrap();
     // SAFETY: `pid` is the worker, a child of this process that has not been waited for.
@@ -314,7 +313,7 @@ fn a_worker_that_did_not_start_is_tried_again_later_and_draws_from_then_on() {
 #[test]
 fn a_picture_a_worker_was_lost_on_is_not_drawn_here_when_no_other_starts() {
     // the first takes the question and ends; none after it says its word
-    let _bench = Bench::with("lost", "if [ $n = 1 ]; then printf pictures >&0; dd bs=4096 count=1 of=/dev/null 2>/dev/null; exit 3; fi; exit 0", LONG);
+    let _bench = Bench::with("lost", "if [ $n = 1 ]; then printf pictures >&0; dd bs=4096 count=1 of=/dev/null 2>/dev/null; exit 3; fi; exit 0", Waits::all(LONG));
     let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "it may be what ended the worker");
     let other = svg("<rect width='16' height='16' fill='#0000ff'/>");
@@ -337,7 +336,7 @@ fn without_a_worker_that_works_pictures_are_drawn_here() {
     }
     // the last two are ended here, not waited for
     for (name, what, wait) in [("ends", "exit 0", LONG), ("silent", "exec sleep 600", Duration::from_millis(300)), ("other", "printf 'no such!' >&0; exec sleep 600", LONG)] {
-        let bench = Bench::with(name, what, wait);
+        let bench = Bench::with(name, what, Waits::all(wait));
         drawn_here();
         foreign::warm_up();
         let started = bench.started();

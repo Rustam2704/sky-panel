@@ -169,12 +169,31 @@ pub(super) fn png_head(data: &[u8]) -> Option<(u32, u32)> {
 pub const COMMAND: &str = "picture-worker";
 /// What the worker says first.
 const READY: &[u8; 8] = b"pictures";
-/// How long the panel waits for the worker's first word, and for each answer. Not what ends a picture that takes for ever: the worker's
+/// How long the panel waits, for each of the three [`Waits`]. Not what ends a picture that takes for ever: the worker's
 /// own [`TIME`] does, which a busy machine does not shorten. It is longer than [`TIME`], so a worker that is late and has not worked
 /// for most of that time was kept from the processor, and its lateness is not the file's.
 const WAIT: Duration = Duration::from_secs(5);
-/// The longest wait before a worker that did not start is tried again, in waits for an answer.
+/// The longest wait before a worker that did not start is tried again, in times of [`Waits::again`].
 const AGAIN_MOST: u32 = 64;
+
+/// How long the panel's side waits, and for what. Three waits and not one: a test that needs one of them short must not cut the others,
+/// which a busy machine makes long.
+#[derive(Clone, Copy, Debug)]
+pub struct Waits {
+    /// for the first word of a worker that was just started; one silent for so long did not start
+    pub word: Duration,
+    /// for each answer; a worker without one by then is ended
+    pub answer: Duration,
+    /// before a worker that did not start is tried again; doubled with each failure in a row
+    pub again: Duration,
+}
+
+impl Waits {
+    /// The same for all three.
+    pub fn all(wait: Duration) -> Waits {
+        Waits { word: wait, answer: wait, again: wait }
+    }
+}
 
 /// The pictures drawn last that are kept for the next time they are asked for: a menu asks for those of its rows at every repaint.
 const KEPT: usize = 64;
@@ -191,12 +210,21 @@ fn pictures() -> MutexGuard<'static, Option<Pictures>> {
 
 /// From here on somebody else's pictures are drawn by `program picture-worker`.
 pub fn use_worker(program: PathBuf) {
-    use_worker_within(program, WAIT);
+    use_worker_within(program, Waits::all(WAIT));
 }
 
-/// [`use_worker`] with a wait of its own for each answer: a test on a busy machine gives more, one of a silent worker less.
-pub fn use_worker_within(program: PathBuf, wait: Duration) {
-    *pictures() = Some(Pictures::new(program, wait));
+/// [`use_worker`] with waits of its own: a test on a busy machine gives more, one of a silent worker less.
+pub fn use_worker_within(program: PathBuf, waits: Waits) {
+    *pictures() = Some(Pictures::new(program, waits));
+}
+
+/// Other waits from here on, for the worker there is and those after it; what is known stays: the worker, its failures, the pictures.
+/// Nothing where no worker was named. For tests: one goes from "not tried again while the wait lasts" to "tried again" by this call, at
+/// a moment of its own choice, and not by a sleep that a busy machine makes too short.
+pub fn waits(waits: Waits) {
+    if let Some(pictures) = pictures().as_mut() {
+        pictures.waits = waits;
+    }
 }
 
 /// Start the worker, if there is one to be used, before the first picture needs it; does not wait for it.
@@ -262,7 +290,7 @@ struct Failed {
 
 struct Pictures {
     program: PathBuf,
-    wait: Duration,
+    waits: Waits,
     worker: Option<Worker>,
     /// until it starts again; meanwhile the pictures are drawn in this process
     failed: Option<Failed>,
@@ -274,8 +302,8 @@ struct Pictures {
 }
 
 impl Pictures {
-    fn new(program: PathBuf, wait: Duration) -> Pictures {
-        Pictures { program, wait, worker: None, failed: None, hasher: RandomState::new(), refused: VecDeque::new(), drawn: VecDeque::new() }
+    fn new(program: PathBuf, waits: Waits) -> Pictures {
+        Pictures { program, waits, worker: None, failed: None, hasher: RandomState::new(), refused: VecDeque::new(), drawn: VecDeque::new() }
     }
 
     fn ask(&mut self, ask: &Ask, from: &Path) -> Answer {
@@ -290,7 +318,7 @@ impl Pictures {
         let file = from.display().to_string();
         // once more with a new worker when the first was ended from outside
         for again in [false, true] {
-            let wait = self.wait;
+            let wait = self.waits.answer;
             let Some(worker) = self.ready_worker() else {
                 // what a worker was lost on is not drawn here: it may be what ended that worker
                 return if again { Answer::Picture(None) } else { Answer::NoWorker };
@@ -358,7 +386,7 @@ impl Pictures {
     fn start(&mut self) {
         self.worker = None;
         if let Some(failed) = &self.failed {
-            let wait = self.wait.saturating_mul(AGAIN_MOST.min(1 << (failed.times - 1).min(31)));
+            let wait = self.waits.again.saturating_mul(AGAIN_MOST.min(1 << (failed.times - 1).min(31)));
             if failed.at.elapsed() < wait {
                 return;
             }
@@ -373,7 +401,7 @@ impl Pictures {
         if self.worker.is_none() {
             self.start();
         }
-        match self.worker.as_mut()?.wait_ready(self.wait) {
+        match self.worker.as_mut()?.wait_ready(self.waits.word) {
             Ok(true) => {
                 if let Some(failed) = self.failed.take() {
                     log::info("picture-worker-back", &[("program", &self.program.display().to_string()), ("after-failures", &failed.times.to_string())]);
@@ -793,7 +821,7 @@ mod tests {
 
     #[test]
     fn the_pictures_kept_are_the_ones_asked_for_last_within_both_limits() {
-        let mut pictures = Pictures::new(PathBuf::new(), WAIT);
+        let mut pictures = Pictures::new(PathBuf::new(), Waits::all(WAIT));
         for hash in 0..KEPT as u64 {
             pictures.keep(drawn(hash, 2));
         }
