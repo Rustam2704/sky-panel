@@ -1091,11 +1091,19 @@ mod tests {
     #[test]
     fn a_request_is_not_refused_by_a_look_at_the_lock() {
         let (_dir, paths) = lock_paths("looker");
-        let looker = std::cell::Cell::new(Some(held(&paths, FlockOperation::LockShared)));
+        let looker = held(&paths, FlockOperation::LockShared);
         let request = std::fs::File::open(&paths.lock).expect("lock file");
-        // the looker lets go when the request has found that nobody fetches: had it been refused, the looker would still be there
-        assert!(take_lock(&request, false, &|| drop(looker.take())).expect("flock"), "nobody fetches");
-        assert!(looker.take().is_none(), "the request met the looker");
+        let (answer, answered) = std::sync::mpsc::channel();
+        // on a thread of its own: a request that waits for a looker it has not let pass never returns
+        std::thread::spawn(move || {
+            let looker = std::cell::Cell::new(Some(looker));
+            // the looker lets go when the request has found that nobody fetches: had it been refused, the looker would still be there
+            let taken = take_lock(&request, false, &|| drop(looker.take()));
+            let _ = answer.send((taken, looker.take().is_none(), request));
+        });
+        let (taken, met, _request) = answered.recv_timeout(std::time::Duration::from_secs(10)).expect("the request waits for a looker that was not told to pass");
+        assert!(taken.expect("flock"), "nobody fetches");
+        assert!(met, "the request met the looker");
         assert!(fetching(&paths), "the request holds the lock exclusive, as a fetcher does");
     }
 
