@@ -236,6 +236,59 @@ fn a_late_signal_of_an_older_subscription_proves_nothing_about_the_newest() {
     assert_eq!(fake.subscriptions(), 2);
 }
 
+/// End the worker's subscription and then its restart, which has delivered nothing: no subscription is alive and none is made.
+fn end_subscription_and_restart(fake: &Fake, menu: &Menu) {
+    fake.end_subscription();
+    fake.wait_subscriptions(2);
+    fake.end_subscription();
+    wait_for(menu, |snapshot| !snapshot.available);
+    assert_eq!(fake.subscriptions(), 2);
+}
+
+/// A pairing may take two minutes, and the subscription may end meanwhile. The answer of the pairing asks for a read, and the read
+/// showed devices whose changes nobody heard until the next opening.
+#[test]
+fn an_answer_that_comes_with_no_subscription_alive_shows_no_devices() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    let events = fake.events();
+    events.send(BtEvent::Agent(true)).unwrap();
+    wait_events_handled(&events, &handle);
+    let (release, gate) = mpsc::channel();
+    *fake.hold_pair.lock().unwrap() = Some(gate);
+    handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    wait_actions(&fake, 1);
+    end_subscription_and_restart(&fake, &handle);
+    assert_eq!(handle.snapshot().busy.len(), 1, "the pairing is still asked");
+    release.send(()).unwrap();
+    let answered = wait_for(&handle, |snapshot| snapshot.busy.is_empty());
+    assert!(!answered.available && answered.devices.is_empty(), "devices are shown and no subscription is alive: {answered:?}");
+    // the read the answer asked for is made at the opening, with a subscription there
+    handle.set_visible(false);
+    handle.set_visible(true);
+    wait_for(&handle, |snapshot| snapshot.available && !snapshot.devices.is_empty());
+    fake.wait_subscriptions(3);
+}
+
+/// «Start service» in the menu that says «unavailable» is asked for by a person, as an opening is: the model listens again, and what it
+/// shows then is heard.
+#[test]
+fn start_service_with_no_subscription_alive_brings_the_next_one() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    end_subscription_and_restart(&fake, &handle);
+    handle.command(BtCommand::StartService);
+    assert_eq!(wait_actions(&fake, 1), [BtAction::StartService]);
+    fake.wait_subscriptions(3);
+    let started = wait_for(&handle, |snapshot| snapshot.available && !snapshot.devices.is_empty());
+    assert_eq!(started.status, BtStatus::None);
+    let mut heard = fixture();
+    heard.devices.push(device("Heard", true, false));
+    fake.change(heard);
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Heard"));
+    assert_eq!(fake.subscriptions(), 3);
+}
+
 #[test]
 fn bluetooth_power_wish_ends_after_result_and_following_read() {
     let mut data = fixture();

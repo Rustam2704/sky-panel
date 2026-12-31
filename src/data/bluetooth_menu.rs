@@ -270,6 +270,7 @@ struct Worker {
     wake: Box<dyn Fn() + Send>,
     data: BtData,
     visible: bool,
+    /// BlueZ is to be read, by [`Self::run`]: with the menu open and a subscription alive.
     changed: bool,
     status: BtStatus,
     read_failed: bool,
@@ -309,7 +310,8 @@ impl Worker {
             }
             while let Ok(message) = rx.try_recv() { self.handle(message); }
             if self.scan_until.is_some_and(|until| Instant::now() >= until) { self.stop_scan(); }
-            if self.changed && self.visible { self.read(); }
+            // what is shown is listened to: with no subscription alive nothing is read, and the read is made when the next one comes
+            if self.changed && self.visible && self.subscriber_active { self.read(); }
             self.publish();
         }
     }
@@ -336,8 +338,8 @@ impl Worker {
     }
 
     /// The next subscription after one that ended while the menu is open. One that delivered a signal is followed at once; a restart
-    /// that delivered nothing waits for the next opening. Asked at the end of a subscription and at a signal of it, whichever is
-    /// handled last.
+    /// that delivered nothing waits for the next opening or for «Start service». Asked at the end of a subscription and at a signal
+    /// of it, whichever is handled last.
     fn restart_subscriber(&mut self) {
         if self.subscriber_active || self.subscriber_retrying || !self.visible { return; }
         self.subscriber_retrying = true;
@@ -421,14 +423,11 @@ impl Worker {
                 }
             }
             Message::Event(number, BtEvent::Changed) => {
+                self.changed = true;
+                // a late signal of an older subscription tells of BlueZ, and nothing of the newest one
                 if number == self.subscription {
-                    self.changed = true;
                     self.subscriber_retrying = false;
                     self.restart_subscriber();
-                } else if self.subscriber_active {
-                    // BlueZ may have changed; of the newest subscription this says nothing. With none alive the next opening reads: a
-                    // read now would show devices whose changes nobody hears
-                    self.changed = true;
                 }
             }
             Message::SubscriberEnded(number, error) => {
@@ -490,6 +489,11 @@ impl Worker {
                         if let Some(adapter) = &self.data.adapter {
                             self.spawn(Did::Other, vec![BtAction::StopDiscovery { adapter: adapter.clone() }]);
                         }
+                    }
+                    // «Start service» is a person's act, as an opening is: a model that listens to nothing tries again
+                    Ok(()) if what == Did::Service && !self.subscriber_active => {
+                        self.subscriber_retrying = false;
+                        self.start_subscriber();
                     }
                     Ok(()) if what != Did::Scan && what != Did::Service && self.status != BtStatus::Scanning => self.status = BtStatus::None,
                     Ok(()) => {}
