@@ -578,31 +578,21 @@ mod tests {
 
     #[test]
     fn prompt_frame_applies_on_enter_key() {
-        let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
-        let pal = Pal::from_theme(text);
-        let env = |k: &str| std::env::var(k).ok();
-        let session = crate::data::sessionconfig::SessionConfig::read(&env);
-        let mut ui = Ui::load(&env, text, &session).expect("ui");
-        let mut pm = Pixmap::new(900, 700).expect("pm");
-        let mut gst = GuiState::default();
+        let mut stand = Stand::new(|_| false);
+        stand.type_text();
+        stand.shell.request_close();
+        assert!(stand.shell.prompt.is_some(), "prompt should be open");
 
-        let mut shell = Shell::new(Box::new(system_runner));
-        shell.apply_enabled = true;
-        shell.request_close();
-        assert!(shell.prompt.is_some(), "prompt should be open");
+        stand.pass(Some(Ev::Key(Key::Enter, Mods::default())));
 
-        let win = Rect::new(0.0, 0.0, 900.0, 700.0);
-        let mut g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass {
-            dpr: 1.0,
-            ev: Some(Ev::Key(Key::Enter, Mods::default())),
-            mods: Mods::default(),
-            paint: false,
-        });
-        shell.frame(&mut g, win);
-        g.finish();
-
-        assert!(shell.prompt.is_none(), "prompt should be dismissed on Enter");
-        assert!(shell.quit, "shell should quit after Enter applied prompt");
+        assert!(stand.shell.prompt.is_none(), "prompt should be dismissed on Enter");
+        assert!(stand.shell.quit, "shell should quit after Enter applied prompt");
+        // Discard answers the two above too, and the typed text is written by then on either answer. Apply alone saves it: the window
+        // goes away next, and a session that was not saved undoes its writes then
+        assert!(!stand.pending(), "the typed text is written");
+        let writes = stand.writes();
+        stand.shell.shutdown();
+        assert_eq!(stand.writes(), writes, "what Apply wrote stays when the window goes away");
     }
 
     #[test]
@@ -669,6 +659,8 @@ mod tests {
         pal: Pal,
         gst: GuiState,
         shell: Shell,
+        /// the commands other than `get` that the helper was given
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Stand {
@@ -676,13 +668,19 @@ mod tests {
             let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
             let env = |k: &str| std::env::var(k).ok();
             let session = crate::data::sessionconfig::SessionConfig::read(&env);
+            let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = writes.clone();
             let factory = move || {
+                let counter = counter.clone();
                 let mut state = serde_json::json!({
                     "items": [{"kind": "command", "id": "one", "color": null, "font": null, "gap": 0, "scale": 1.0, "visible": true}],
                     "look": {},
                 });
                 // a folder under a file cannot be made: the session's backup is not written anywhere
                 Runner::new(std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/none")), move |cmd: &[String]| {
+                    if cmd[0] != "get" {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     if cmd[0] == "set" {
                         if refused(&cmd[1]) {
                             return Outcome { code: 1, stdout: String::new(), stderr: "refused".to_string() };
@@ -698,9 +696,14 @@ mod tests {
                 pal: Pal::from_theme(text),
                 gst: GuiState::default(),
                 shell: Shell::new(Box::new(factory)),
+                writes,
             };
             stand.click(260.0, 60.0);
             stand
+        }
+
+        fn writes(&self) -> usize {
+            self.writes.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn pass(&mut self, ev: Option<Ev>) {
