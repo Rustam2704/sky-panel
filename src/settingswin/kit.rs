@@ -537,7 +537,13 @@ impl<'a> Gui<'a> {
                 st.pointer_in = true;
                 st.down = false;
             }
-            Some(Ev::Leave) => st.pointer_in = false,
+            Some(Ev::Leave) => {
+                // a held button keeps the pointer on its surface: one that leaves (a cancelled touch, a device that is gone) sends no
+                // `Up` any more, so the press ends here; the widget that holds it (`active`) lets go in `finish`, as after an `Up`
+                st.pointer_in = false;
+                st.down = false;
+                st.combo_press = None;
+            }
             _ => {}
         }
         let clip = Rect::new(0.0, 0.0, f64::from(pm.width()) / dpr, f64::from(pm.height()) / dpr);
@@ -1832,6 +1838,39 @@ mod tests {
         };
         assert_eq!(hits_under(Rect::new(50.0, 20.0, 20.0, 20.0)), (false, true), "the popup is over the point: it takes it, the widget does not");
         assert_eq!(hits_under(Rect::new(10.0, 20.0, 20.0, 20.0)), (true, false), "the popup is elsewhere in the window");
+    }
+
+    #[test]
+    fn a_pointer_that_leaves_ends_the_press() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        let (button, slider) = (Rect::new(10.0, 10.0, 100.0, 30.0), Rect::new(10.0, 50.0, 116.0, 20.0));
+        let mut pass = |gst: &mut GuiState, ev: Ev| {
+            let mut g = Gui::new(&mut rig.ui, &mut pm, gst, &rig.pal, Pass { dpr: 1.0, ev: Some(ev), mods: Mods::default(), paint: true });
+            g.button("b", button, None, "OK", true);
+            let moved = g.slider("s", slider, 0.0, 0.0, 100.0, 1.0);
+            g.finish();
+            // a point of the button beside its label
+            let p = pm.pixel(18, 18).expect("a pixel of the button").demultiply();
+            (moved, [p.red(), p.green(), p.blue(), p.alpha()])
+        };
+        let hovered = pass(&mut GuiState::default(), Ev::Move(60.0, 25.0)).1;
+        let idle = pass(&mut GuiState::default(), Ev::Move(150.0, 90.0)).1;
+        assert_ne!(hovered, idle);
+
+        // a press beside the widgets, and one that holds the slider; no release comes, the device is gone
+        for x in [150.0, 68.0] {
+            let mut gst = GuiState::default();
+            let held = pass(&mut gst, Ev::Down(x, 60.0)).0;
+            assert_eq!((held, gst.active), if x == 68.0 { (Some(50.0), Some(id_of("s"))) } else { (None, None) });
+            gst.combo_press = Some((id_of("c"), 2));
+            pass(&mut gst, Ev::Leave);
+            assert!(!gst.down, "press at {x}: the pointer left and the press goes on");
+            assert_eq!(gst.active, None, "press at {x}: a widget still holds the press");
+            assert_eq!(gst.combo_press, None, "press at {x}: a row of a combo list still holds the press");
+            assert_eq!(pass(&mut gst, Ev::Move(88.0, 60.0)).0, None, "press at {x}: the slider follows a pointer that presses nothing");
+            assert_eq!(pass(&mut gst, Ev::Move(60.0, 25.0)).1, hovered, "press at {x}: the button under the pointer shows no hover");
+        }
     }
 
     #[test]
