@@ -387,17 +387,37 @@ fn reconcile(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &m
 /// The panel answers for mute: take the keys of both mute bindings and register them as the panel's own.
 fn take_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
     reconcile(svc, env, held);
-    held.holding = true;
+    take_mute_bindings(svc, env, held);
+}
+
+/// The take of both mute bindings, all or nothing. A key is taken in two steps, off the stock action and then onto the panel's
+/// own, and a take that stopped between them would leave the key on no action. So the first step that fails gives the whole
+/// take up at once, in one pass, and the keys are plasma-pa's again. When the service does not answer the give-back either, the
+/// record stays for the next change of the duty, the next registration or the stop.
+fn take_mute_bindings(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
     for b in mute_bindings() {
-        if let Err(e) = take_stock(svc, env, b) { log::warn("shortcut-take-failed", &[("action", b.action), ("error", &e)]); }
-        if let Err(e) = register_binding(svc, b) { log::warn("shortcut-register-failed", &[("action", b.action), ("error", &e.to_string())]); }
+        let failed = match take_stock(svc, env, b) {
+            Err(e) => Some(("shortcut-take-failed", e)),
+            Ok(()) => register_binding(svc, b).err().map(|e| ("shortcut-register-failed", e.to_string())),
+        };
+        let Some((event, error)) = failed else { continue };
+        log::warn(event, &[("action", b.action), ("error", &error)]);
+        hand_back(svc, env, held);
+        log::warn("mute-keys-take-undone", &[("error", &error)]);
+        return;
     }
+    held.holding = true;
 }
 
 /// The panel stops answering for mute: the recorded keys go back and its own mute actions are set inactive.
 fn release_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
     reconcile(svc, env, held);
     if !held.holding && !record_exists(env) { return; }
+    hand_back(svc, env, held);
+}
+
+/// The recorded keys go back, the panel's own mute actions are set inactive, and the process holds nothing.
+fn hand_back(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
     give_back_recorded(svc, env);
     for b in mute_bindings() {
         if let Err(e) = svc.inactive(b) { log::warn("shortcut-inactive-failed", &[("action", b.action), ("error", &e.to_string())]); }
@@ -501,14 +521,12 @@ fn apply(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty)
 pub fn register_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty) -> zbus::Result<()> {
     let mut holding = duty.lock();
     let wanted = duty.is_wanted();
-    if wanted { reconcile(svc, env, &mut holding); holding.holding = true; } else { release_mute(svc, env, &mut holding); }
-    for b in &BINDINGS {
-        if matches!(b.does, Does::Mute { .. }) {
-            if !wanted { continue; }
-            if let Err(e) = take_stock(svc, env, b) { log::warn("shortcut-take-failed", &[("action", b.action), ("error", &e)]); }
-        }
+    if wanted { reconcile(svc, env, &mut holding); } else { release_mute(svc, env, &mut holding); }
+    for b in BINDINGS.iter().filter(|b| !matches!(b.does, Does::Mute { .. })) {
         register_binding(svc, b)?;
     }
+    // a take that fails is given up and logged where it failed; it is no failure of the registration
+    if wanted { take_mute_bindings(svc, env, &mut holding); }
     let path = svc.component()?;
     if path != component_path(COMPONENT) {
         // the subscription below is to the computed path; a service that names it otherwise would never be heard
@@ -759,6 +777,8 @@ mod tests {
         calls: std::cell::RefCell<Vec<String>>,
         /// keys the service takes without an error and does not apply
         refuse: std::cell::RefCell<Vec<i32>>,
+        /// calls, named as in `calls`, that the service fails once and does not carry out
+        failing: std::cell::RefCell<Vec<String>>,
     }
     impl Fake {
         fn with_stock(mute: Vec<Seq>, mic: Vec<Seq>) -> Fake {
@@ -771,13 +791,21 @@ mod tests {
             self.held.borrow().get(&(component.into(), action.into())).map(|v| v.iter().map(|s| s.0[0]).collect()).unwrap_or_default()
         }
         fn called(&self, what: &str) -> usize { self.calls.borrow().iter().filter(|c| c.starts_with(what)).count() }
+        /// Records the call; fails it when `failing` names it, and only that once.
+        fn call(&self, call: String) -> zbus::Result<()> {
+            self.calls.borrow_mut().push(call.clone());
+            let mut failing = self.failing.borrow_mut();
+            let Some(i) = failing.iter().position(|f| *f == call) else { return Ok(()) };
+            failing.remove(i);
+            Err(zbus::Error::Failure(call))
+        }
     }
     impl Service for Fake {
         fn stock_held(&self, id: &[&str]) -> zbus::Result<Vec<Seq>> {
             Ok(self.held.borrow().get(&(id[0].into(), id[1].into())).cloned().unwrap_or_default())
         }
         fn set_stock(&self, id: &[&str], keys: Vec<Seq>) -> zbus::Result<()> {
-            self.calls.borrow_mut().push(format!("set_stock {}", id[1]));
+            self.call(format!("set_stock {}", id[1]))?;
             // the service gives a key to no second action
             for k in &keys {
                 let other = self.held.borrow().iter().find(|(h, v)| **h != (id[0].to_string(), id[1].to_string()) && v.contains(k)).map(|(h, _)| h.clone());
@@ -796,7 +824,7 @@ mod tests {
             Ok(())
         }
         fn register_own(&self, b: &Binding) -> zbus::Result<Vec<Seq>> {
-            self.calls.borrow_mut().push(format!("register_own {}", b.action));
+            self.call(format!("register_own {}", b.action))?;
             // what the service accepts: the keys no other action holds
             let given: Vec<Seq> = b.keys.iter().filter(|k| self.holder(**k).unwrap().is_none()).map(|k| seq(*k)).collect();
             self.held.borrow_mut().insert((COMPONENT.to_string(), b.action.to_string()), given.clone());
@@ -987,5 +1015,66 @@ mod tests {
         take_stock(&svc, &env, &BINDINGS[5]).unwrap();
         assert_eq!(std::fs::read(record_dir(&dir).join("mute-keys.json.bad")).unwrap(), b"{");
         assert_eq!(mute::load_keys_record(&env).unwrap().unwrap().taken[0].keys, [vec![A, 0, 0, 0]]);
+    }
+
+    /// The keys are on the stock actions and nowhere else, with no record of a take.
+    fn assert_keys_on_stock(svc: &Fake, env: &impl Fn(&str) -> Option<String>, case: &str) {
+        assert_eq!(svc.keys("kmix", "mute"), [KEY_VOLUME_MUTE], "the stock action holds its key ({case})");
+        assert_eq!(svc.keys("kmix", "mic_mute"), [A, B], "the stock action holds its keys ({case})");
+        assert_eq!(mute::load_keys_record(env), Ok(None), "no record is left ({case})");
+        for b in mute_bindings() {
+            assert_eq!(svc.keys(COMPONENT, b.action), Vec::<i32>::new(), "{} holds none ({case})", b.action);
+            assert_eq!(svc.called(&format!("inactive {}", b.action)), 1, "{} is set inactive ({case})", b.action);
+        }
+    }
+
+    fn assert_keys_taken(svc: &Fake, case: &str) {
+        assert_eq!(svc.keys("kmix", "mute"), Vec::<i32>::new(), "{case}");
+        assert_eq!(svc.keys("kmix", "mic_mute"), Vec::<i32>::new(), "{case}");
+        assert_eq!(svc.keys(COMPONENT, "mute"), [KEY_VOLUME_MUTE], "{case}");
+        assert_eq!(svc.keys(COMPONENT, "mic-mute"), [A, B], "{case}");
+    }
+
+    // a take that fails half-way is given up whole, whichever binding it fails at: no key is left on no action
+    #[test]
+    fn a_take_that_fails_half_way_leaves_the_keys_on_the_stock_actions() {
+        for b in mute_bindings() {
+            let dir = crate::scratch::ScratchDir::new("keys-undone");
+            let env = env(&dir);
+            let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+            svc.failing.borrow_mut().push(format!("register_own {}", b.action));
+            let wanted = duty(true);
+            apply(&svc, &env, &wanted);
+            assert_keys_on_stock(&svc, &env, b.action);
+            assert!(!wanted.lock().holding);
+            // the next change takes them
+            apply(&svc, &env, &wanted);
+            assert_keys_taken(&svc, b.action);
+            assert!(wanted.lock().holding);
+        }
+    }
+
+    // the same through the registration, which registers the menu keys all the same
+    #[test]
+    fn a_registration_whose_take_fails_gives_the_keys_back_and_registers_the_menus() {
+        for b in mute_bindings() {
+            let dir = crate::scratch::ScratchDir::new("keys-undone-register");
+            let env = env(&dir);
+            let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+            svc.failing.borrow_mut().push(format!("register_own {}", b.action));
+            let wanted = duty(true);
+            let registered = register_all(&svc, &env, &wanted);
+            assert_keys_on_stock(&svc, &env, b.action);
+            assert!(!wanted.lock().holding);
+            let menus: Vec<&Binding> = BINDINGS.iter().filter(|m| matches!(m.does, Does::Menu { .. })).collect();
+            assert_eq!(menus.len(), 4);
+            for m in menus {
+                assert_eq!(svc.called(&format!("register_own {}", m.action)), 1, "{}", m.action);
+            }
+            registered.unwrap();
+            register_all(&svc, &env, &wanted).unwrap();
+            assert_keys_taken(&svc, b.action);
+            assert!(wanted.lock().holding);
+        }
     }
 }
