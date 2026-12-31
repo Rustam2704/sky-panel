@@ -426,9 +426,8 @@ impl Item for AudioItem {
         let local = IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, area.width() as u32, area.height() as u32);
         let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
         // the GPU scene graph multiplies the texel by qt_Opacity per 8-bit channel (`vector::fade`), tiny-skia's opacity rounds otherwise
-        // the sign of a picture that the sound is off is never dimmed (owner 25.12: it has to be seen at once)
-        let off = self.art.is_some() && self.state.is_some_and(|s| s.muted);
-        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit || off));
+        // a muted picture is dimmed at rest like every item of the bar, so that the pointer over it is seen (owner 31.12: no exception)
+        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit));
         let paint = PixmapPaint::default();
         canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
     }
@@ -668,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn a_muted_picture_of_the_collection_is_never_dimmed() {
+    fn a_muted_picture_of_the_collection_is_lit_by_the_pointer_like_any_item() {
         let art = LevelArt::plain(r#"{"how":"fill","height":44}"#, [0, 0, 200]);
         let whole = picture_with(&art);
         assert_eq!((whole.w, whole.h), (74.0, 44.0));
@@ -683,7 +682,12 @@ mod tests {
         let on = brightest(&mut item);
         assert!(on.is_some_and(|(r, b)| r == 0 && b < 140), "{on:?}: at rest it is dimmed");
         assert!(item.apply(state(50, true)).is_some());
-        assert_eq!(brightest(&mut item), Some((255, 255)));
+        let rest = brightest(&mut item);
+        assert!(rest.is_some_and(|(r, b)| r == b && (1..255).contains(&r)), "{rest:?}: muted, at rest it is dimmed like any item");
+        assert_eq!(item.set_lit(true), Some(item.bounds()));
+        assert_eq!(brightest(&mut item), Some((255, 255)), "under the pointer it is at full brightness");
+        assert_eq!(item.set_lit(false), Some(item.bounds()));
+        assert_eq!(brightest(&mut item), rest, "the pointer gone, it is dimmed again");
         assert!(item.apply(state(70, true)).is_none(), "muted is muted");
     }
 }
