@@ -225,8 +225,9 @@ impl WindowsClient {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// Register a consumer that is told after every batch of changes (the presence feed of the telegram item,
-    /// `data::windows::PresenceWatcher::update`, the dock's model in step 3.2).
+    /// Register a consumer that is told after every batch of changes. The panel registers none today: its loop reads the model
+    /// after a batch (the Telegram item through `items::telegram::windows_running`); `data::windows::PresenceWatcher`, made for
+    /// this hook, is used by its own test only.
     pub fn add_observer(&mut self, observer: Observer) {
         self.observers.push(observer);
     }

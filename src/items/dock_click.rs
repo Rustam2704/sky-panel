@@ -123,7 +123,8 @@ pub fn tray_item_of_launcher(
 /// the media viewer), and with a call open the click reached the call and never the chats (28.12.2026). Those windows are in the
 /// indicator's hover list. On any other instance a plain click goes to the windows of the row.
 pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, slot: Option<&Key>, force_new: bool, start_without_window: bool) -> Option<Request> {
-    // `if (!slot) return` (:135), after the `startWithoutWindow` of an instance that has one (:136)
+    // `if (!slot) return` (:135); the original's last revision starts the instance's `startWithoutWindow` on that same line
+    // first: `if (!slot) { if (startWithoutWindow) startWithoutWindow(); return }`
     let Some(row) = slot.and_then(|key| rows.iter().find(|r| &r.key == key)) else {
         return start_without_window.then_some(Request::StartWithoutWindow);
     };
