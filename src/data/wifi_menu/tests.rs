@@ -793,6 +793,7 @@ fn wireless_off() {
         wait_actions(&fake, 1)[0],
         NmAction::SetWireless(false)
     ));
+    calls_ended(&handle, 0);
     let mut raw = fixture();
     raw.wireless_enabled = false;
     raw.devices.clear();
@@ -1035,6 +1036,7 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
     assert_eq!(wait_for(&handle, |s| s.rows.len() == 3).airplane, Some(false));
     handle.command(WifiCommand::SetAirplane(true));
     let actions = wait_actions(&fake, 3);
+    calls_ended(&handle, 0);
     assert!(matches!(actions[..3], [NmAction::SetWireless(false), NmAction::SetWwan(false), NmAction::SetBluetooth(false)]), "{actions:?}");
     raw.wireless_enabled = false;
     raw.bluetooth_powered = Some(false);
@@ -1043,6 +1045,7 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
     wait_for(&handle, |s| s.airplane == Some(true));
     handle.command(WifiCommand::SetAirplane(false));
     let actions = wait_actions(&fake, 5);
+    calls_ended(&handle, 0);
     assert!(matches!(actions[3..5], [NmAction::SetWireless(true), NmAction::SetBluetooth(true)]), "{actions:?}");
     // Wi-Fi off alone is not airplane mode
     raw.bluetooth_powered = Some(true);
@@ -1417,12 +1420,14 @@ fn only_a_refusal_with_the_menu_open_asks_for_the_key() {
     fake.wpa(WpaFact::PskMismatch);
     // the deactivation and the blocked autoconnect
     wait_actions(&fake, 2);
+    calls_ended(&handle, 0);
     *fake.data.lock().unwrap() = sae_beta();
     handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| refused(s, false));
     fake.state(beta_going(50), 40, 30, 0);
     fake.wpa(WpaFact::PskMismatch);
     wait_actions(&fake, 4);
+    calls_ended(&handle, 0);
     fake.change(sae_beta());
     wait_for(&handle, |s| refused(s, true));
     handle.set_menu(MenuState::Closed);
@@ -1580,6 +1585,7 @@ fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
     let actions = wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     assert!(matches!(&actions[0], NmAction::AddAndActivate { device, .. } if device == "/D/1"));
     fake.state(trying(with_gamma(), "Gamma"), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
@@ -1609,6 +1615,7 @@ fn a_new_network_that_connects_is_made_permanent() {
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let trial = trying(with_gamma(), "Gamma");
     fake.state(trial.clone(), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
@@ -1628,6 +1635,7 @@ fn a_new_key_for_a_saved_network_replaces_the_old_only_after_it_worked() {
         let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
         handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
         wait_actions(&fake, 1);
+        calls_ended(&handle, 0);
         let trial = trying(fixture(), "Alpha");
         fake.state(trial.clone(), 40, 30, 0);
         wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
@@ -1674,6 +1682,7 @@ fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
     *fake.data.lock().unwrap() = beta_going(40);
     handle.command(WifiCommand::Activate { key });
     let actions = wait_actions(&fake, 2);
+    calls_ended(&handle, 0);
     assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
     fake.change(nothing_active(30));
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
@@ -1691,6 +1700,7 @@ fn reaching_ip_config_cancels_the_deadline() {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let mut going = fixture();
     going.devices[0].state = 70;
     going.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
@@ -1860,6 +1870,7 @@ fn start_beta(fake: &Arc<Fake>, timeout: Duration) -> Menu {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(fake, 1);
+    calls_ended(&handle, 0);
     fake.state(beta_going(40), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
     handle
@@ -1887,11 +1898,13 @@ fn a_psk_mismatch_ends_the_attempt_within_one_event() {
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let trial = trying(with_gamma().tap(|d| d.devices[0].interface = "wlan0".into()), "Gamma");
     fake.state(trial, 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
     fake.wpa(WpaFact::PskMismatch);
     let actions = wait_actions(&fake, 2);
+    calls_ended(&handle, 0);
     assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
     // a new network has no saved profile whose retries could be stopped; NetworkManager ends the activation
     fake.state(with_gamma().tap(|d| { d.devices[0].interface = "wlan0".into(); d.devices[0].state = 30; }), 30, 50, 0);
@@ -1949,6 +1962,7 @@ fn what_is_not_a_refused_password_is_left_to_the_deadline() {
     event.send(NmEvent::Wpa { ifname: "wlan9".into(), fact: WpaFact::PskMismatch }).unwrap();
     assert_quiet(&fake, &handle, 1);
     let actions = wait_actions(&fake, 2);
+    calls_ended(&handle, 0);
     assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
     idle_beta(&fake, sae_beta());
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
@@ -1970,6 +1984,7 @@ fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
     assert!(fake.actions().is_empty(), "{:?}", fake.actions());
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let mut going = beta_going(40);
     going.profiles[1].security = SecurityType::WpaPsk;
     fake.state(going, 40, 30, 0);
@@ -2006,6 +2021,7 @@ fn a_refusal_of_the_network_before_is_not_charged_to_the_one_just_started() {
         *fake.data.lock().unwrap() = beta_going(50);
         handle.command(WifiCommand::Activate { key: row_named(&s, "Beta").key.clone() });
         wait_actions(&fake, 1);
+        calls_ended(&handle, 0);
         fake.wpa(WpaFact::PskMismatch);
         fake.wait_events_handled();
         // the calls go out in the order they were issued: whatever the refusal had caused would stand before this one
@@ -2031,6 +2047,7 @@ fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let mut going = beta_going(50);
     going.profiles[1].timestamp = 0;
     fake.state(going, 40, 30, 0);
@@ -2286,6 +2303,7 @@ fn a_disconnect_while_connecting_is_not_a_failure_later() {
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Deactivate { key });
     wait_actions(&fake, 2);
+    calls_ended(&handle, 0);
     idle_beta(&fake, sae_beta());
     // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
     std::thread::sleep(deadline + deadline / 2);
