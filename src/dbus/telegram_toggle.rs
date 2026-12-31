@@ -16,6 +16,11 @@
 //! Call», the viewer «Media viewer». One candidate is the window of the click. None, or more than one, is `none`: nothing is touched and
 //! Telegram itself brings its main window. No window is taken for its place in KWin's list.
 //!
+//! The title is the one the program gave (`captionNormal`, offered to a script by KWin 6.2 and later), not KWin's `caption`, which puts
+//! more after it: a translated note while the window does not answer (KWin v6.8.4 `src/window.cpp:3173-3181`), the window's shortcut
+//! (`src/waylandwindow.cpp:170-177`, `src/window.cpp:3165-3171`), the host of a remote X11 client (`src/x11window.cpp:1741-1750`). On an
+//! older KWin `caption` is read.
+//!
 //! The mark «not in the task list» (`skipTaskbar`) is not read, because it does not tell the chats: a desktop without the KWin script
 //! `sky-windows` has no such mark, and one given to Telegram's first window is on the call when that comes in while Telegram sits in the
 //! tray, and is missing on a main window shown again during a call. The two patterns of the title are a contract with that script (the
@@ -50,12 +55,13 @@ pub const TELEGRAM: &str = "Telegram";
 
 /// `SCRIPT` (lines 14-24), `%(name)s` = the unique name of the connection that loaded it. The choice of the window is not the original's,
 /// which took the first window titled `Telegram…`, else the first Telegram window of the list: the only window with a title of the chats is
-/// taken, else none (the rule and its reasons are in the module's doc). The string is raw: JavaScript reads the `\u` escapes of the
-/// patterns.
+/// taken, else none (the rule and its reasons are in the module's doc); both patterns test `title`, the program's own title where KWin
+/// offers it, else `caption`. The string is raw: JavaScript reads the `\u` escapes of the patterns.
 const SCRIPT: &str = r#"
 const wanted = /telegram/i;
 const list = workspace.windowList().filter(w => w.normalWindow && wanted.test(w.resourceClass + " " + w.resourceName + " " + w.desktopFileName));
-const chats = list.filter(w => /^Telegram( \(\d+\))?$/.test(w.caption) || /^(\(\d+\) )?[\u200E\u200F]\u2068/.test(w.caption));
+const title = w => typeof w.captionNormal === "string" ? w.captionNormal : w.caption;
+const chats = list.filter(w => /^Telegram( \(\d+\))?$/.test(title(w)) || /^(\(\d+\) )?[\u200E\u200F]\u2068/.test(title(w)));
 let state = "none";
 if (chats.length === 1) {
     const main = chats[0];
@@ -298,7 +304,12 @@ mod tests {
         class: &'static str,
         name: &'static str,
         desktop_file: &'static str,
+        /// The title the program gave.
         caption: &'static str,
+        /// What KWin puts after it in `caption`.
+        kwin_adds: &'static str,
+        /// Whether this KWin offers `captionNormal`.
+        own_title: bool,
         normal: bool,
         skip_taskbar: bool,
         active: bool,
@@ -307,7 +318,7 @@ mod tests {
 
     /// A window of Telegram with this title: a normal one, in the task list, neither active nor minimised.
     fn telegram(caption: &'static str) -> Win {
-        Win { class: "org.telegram.desktop", name: "Telegram", desktop_file: "org.telegram.desktop", caption, normal: true, skip_taskbar: false, active: false, minimized: false }
+        Win { class: "org.telegram.desktop", name: "Telegram", desktop_file: "org.telegram.desktop", caption, kwin_adds: "", own_title: true, normal: true, skip_taskbar: false, active: false, minimized: false }
     }
 
     /// What the script did with `wins` in KWin's list: every `callDBus` with its arguments, the windows it activated (by their place in
@@ -318,9 +329,10 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(id, w)| {
+                let own_title = if w.own_title { format!("captionNormal: {:?}, ", w.caption) } else { String::new() };
                 format!(
-                    "{{ id: {id}, resourceClass: {:?}, resourceName: {:?}, desktopFileName: {:?}, caption: {:?}, normalWindow: {}, skipTaskbar: {}, active: {}, minimized: {} }},\n",
-                    w.class, w.name, w.desktop_file, w.caption, w.normal, w.skip_taskbar, w.active, w.minimized
+                    "{{ id: {id}, resourceClass: {:?}, resourceName: {:?}, desktopFileName: {:?}, caption: {:?}, {own_title}normalWindow: {}, skipTaskbar: {}, active: {}, minimized: {} }},\n",
+                    w.class, w.name, w.desktop_file, format!("{}{}", w.caption, w.kwin_adds), w.normal, w.skip_taskbar, w.active, w.minimized
                 )
             })
             .collect();
@@ -396,6 +408,14 @@ mod tests {
 
         check("11: not a normal window", &[Win { normal: false, ..telegram("Telegram") }], "none", &[], &[false]);
         check("12: the media viewer alone", &[telegram("Media viewer")], "none", &[], &[false]);
+
+        check("13: the main window does not answer", &[Win { kwin_adds: " (Not Responding)", ..telegram("Telegram") }], "shown", &[0], &[false]);
+        check("13: the main window has a window shortcut, a chat open", &[Win { kwin_adds: " {Meta+T}", ..telegram(CHAT) }], "shown", &[0], &[false]);
+
+        check("14: two windows titled as the chats, the second numbered by KWin", &[telegram("Telegram"), Win { kwin_adds: " <2>", ..telegram("Telegram") }], "none", &[], &[false, false]);
+
+        check("15: a KWin without the program's own title: the caption is read", &[Win { own_title: false, ..telegram("Telegram (3)") }], "shown", &[0], &[false]);
+        check("15: a KWin without the program's own title, the window does not answer", &[Win { own_title: false, kwin_adds: " (Not Responding)", ..telegram("Telegram") }], "none", &[], &[false]);
 
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
