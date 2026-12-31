@@ -1091,6 +1091,18 @@ fn airplane_mode_switched_on_twice_before_a_read_brings_bluetooth_back() {
     airplane.assert_off_brings_bluetooth_back();
 }
 
+/// "On" pressed again after a read has seen the first one (a press from a picture drawn before it): airplane mode is on already,
+/// what the read says of Bluetooth is the first press's work, and "off" still brings Bluetooth back.
+#[test]
+fn airplane_mode_switched_on_again_after_a_read_brings_bluetooth_back() {
+    let mut airplane = Airplane::new();
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.assert_off_brings_bluetooth_back();
+}
+
 /// Once a read has seen the switch, the read says what Bluetooth is: one the person turned off themselves stays off.
 #[test]
 fn airplane_mode_leaves_a_bluetooth_that_was_turned_off_by_hand_off() {

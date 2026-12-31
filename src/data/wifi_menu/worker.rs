@@ -307,7 +307,8 @@ pub(super) struct Worker {
     action_error: Option<String>,
     /// A command named a network that is no longer in the list; said until the user does something else.
     gone: Option<String>,
-    /// Airplane mode remembers whether Bluetooth was on, to bring it back (`BLUETOOTH_WAS_ON`).
+    /// Whether Bluetooth was on before airplane mode, which brings it back (`BLUETOOTH_WAS_ON`); entered by the "on" that starts
+    /// airplane mode.
     bluetooth_was_on: bool,
     /// The last airplane switch that called Bluetooth: its number, and [`Self::reads`] when it was answered (`None` before that).
     /// Until a read has seen it ([`Self::unseen`]), `bluetooth_was_on` is newer than the read.
@@ -635,8 +636,10 @@ impl Worker {
                 let actions = if on {
                     self.cancel_attempts();
                     // a read that has not seen the worker's own last Bluetooth call does not say what Bluetooth is now, and what is
-                    // remembered does: after an "off" it is on exactly when that brought it back, after an "on" nothing new is entered
-                    if self.bluetooth_switch.is_none_or(|(_, answered)| !self.unseen(answered)) {
+                    // remembered does: after an "off" it is on exactly when that brought it back, after an "on" nothing new is entered.
+                    // An "on" when airplane mode is on already (pressed on an older picture) does not start it: Bluetooth is off then
+                    // because of airplane mode, not before it
+                    if !airplane_on(&self.raw) && self.bluetooth_switch.is_none_or(|(_, answered)| !self.unseen(answered)) {
                         self.bluetooth_was_on = self.raw.bluetooth_powered == Some(true);
                     }
                     let mut all = vec![NmAction::SetWireless(false), NmAction::SetWwan(false)];
@@ -1228,13 +1231,17 @@ fn with_saved_key(snapshot: &mut WifiSnapshot, key: &KeyState) {
     }
 }
 
+/// `parse_airplane_state`: Wi-Fi off and Bluetooth off.
+fn airplane_on(raw: &NmData) -> bool {
+    !raw.wireless_enabled && raw.bluetooth_powered != Some(true)
+}
+
 /// The menu's picture of NetworkManager's.
 pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKey, String>, pending: &HashSet<WifiRowKey>, scanning: bool, error: &Option<String>) -> WifiSnapshot {
     WifiSnapshot {
         wireless_enabled: raw.wireless_enabled,
         hardware_enabled: raw.hardware_enabled,
-        // `parse_airplane_state`: Wi-Fi off and Bluetooth off
-        airplane: Some(!raw.wireless_enabled && raw.bluetooth_powered != Some(true)),
+        airplane: Some(airplane_on(raw)),
         rows: build_rows(raw, filter, errors, pending),
         scanning,
         refreshing: false,
