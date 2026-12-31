@@ -505,6 +505,7 @@ mod tests {
             });
             page.choice = Some(choice);
             draw(&mut page, Some(Ev::Key(Key::Escape, Mods::default())));
+            assert!(!page.modal_open());
             assert!(calls.lock().unwrap().is_empty());
             page.choice = Some(choice);
             let mut state = GuiState::default();
