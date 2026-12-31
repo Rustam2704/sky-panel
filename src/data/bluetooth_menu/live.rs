@@ -18,6 +18,7 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
 const AGENT_PATH: &str = "/org/sky_desktop/BluetoothAgent";
+const ALREADY_EXISTS: &str = "org.bluez.Error.AlreadyExists";
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 pub struct SystemBluez {
@@ -85,15 +86,18 @@ impl SystemBluez {
 /// incoming request went to a question that is drawn only inside the open menu and, with the menu closed, waited unseen until
 /// BlueZ gave up (`REQUEST_TIMEOUT`, 60 s) - the phone saw a refusal. BlueZ still falls back to this agent when no agent took
 /// the role (`agent_create`: the first agent registered, or the next one queued once the default leaves).
+/// BlueZ keeps one agent for a connection and answers a further registration with `AlreadyExists`: the agent is there, so that is
+/// a registration too.
 fn register_agent(connection: &Connection, events: &mpsc::Sender<BtEvent>) {
-    let registered = (|| -> Result<(), String> {
-        let manager = Proxy::new(connection, BLUEZ, "/org/bluez", AGENT_MANAGER).map_err(err)?;
-        let path = ObjectPath::try_from(AGENT_PATH).map_err(err)?;
-        let _: () = manager.call("RegisterAgent", &(&path, "DisplayYesNo")).map_err(err)?;
-        Ok(())
+    let registered = (|| -> zbus::Result<()> {
+        let manager = Proxy::new(connection, BLUEZ, "/org/bluez", AGENT_MANAGER)?;
+        match manager.call("RegisterAgent", &(ObjectPath::try_from(AGENT_PATH)?, "DisplayYesNo")) {
+            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == ALREADY_EXISTS => Ok(()),
+            answer => answer,
+        }
     })();
     if let Err(e) = &registered {
-        log::warn("bluetooth-menu", &[("state", "agent-not-registered"), ("error", e)]);
+        log::warn("bluetooth-menu", &[("state", "agent-not-registered"), ("error", &err(e))]);
     }
     let _ = events.send(BtEvent::Agent(registered.is_ok()));
 }
@@ -223,13 +227,14 @@ impl BtBus for SystemBluez {
 
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
         self.connection.object_server().at(AGENT_PATH, Agent { events: events.clone() }).map_err(err)?;
-        register_agent(&self.connection, &events);
-        // `Gio.bus_watch_name`: BlueZ appearing registers the agent again, BlueZ vanishing ends an open question
+        // `Gio.bus_watch_name`: BlueZ appearing registers the agent again, BlueZ vanishing ends an open question. The watch is made
+        // before the first registration: an owner that comes while that one is on its way is then heard too
         let owner = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender("org.freedesktop.DBus").map_err(err)?.member("NameOwnerChanged").map_err(err)?.arg(0, BLUEZ).map_err(err)?.build();
+        let owners = MessageIterator::for_match_rule(owner, &self.connection, Some(8)).map_err(err)?;
+        register_agent(&self.connection, &events);
         let (connection, owner_events) = (self.connection.clone(), events.clone());
         std::thread::spawn(move || {
-            let Ok(stream) = MessageIterator::for_match_rule(owner, &connection, Some(8)) else { return };
-            for message in stream.flatten() {
+            for message in owners.flatten() {
                 let Ok((_, _, new_owner)) = message.body().deserialize::<(String, String, String)>() else { continue };
                 if new_owner.is_empty() {
                     let _ = owner_events.send(BtEvent::Agent(false));
@@ -256,9 +261,11 @@ impl BtBus for SystemBluez {
 #[cfg(test)]
 mod bus_tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
     use std::time::Duration;
     use sky_testbus::TestBus;
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
     #[test]
     fn bluez_object_read_errors_are_not_absence() {
@@ -274,35 +281,65 @@ mod bus_tests {
         assert!(required_flag(&wrong, "Powered").is_err());
     }
 
-    /// BlueZ's `AgentManager1`, faked: each call with the unique name of its caller.
+    /// A call of BlueZ's `AgentManager1` and the unique name of its caller.
+    type Call = (String, String);
+
+    /// BlueZ's `AgentManager1`, faked: each call is told as an event, before it is answered.
     struct FakeManager {
-        calls: Arc<Mutex<Vec<(String, String)>>>,
+        calls: mpsc::Sender<Call>,
+        /// The callers that have an agent here.
+        agents: Mutex<HashSet<String>>,
+        /// This BlueZ goes while an agent registers: it gives its name up before it answers.
+        leaves: bool,
+    }
+
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.bluez.Error")]
+    enum ManagerError {
+        #[zbus(error)]
+        ZBus(zbus::Error),
+        AlreadyExists(String),
     }
 
     #[zbus::interface(name = "org.bluez.AgentManager1")]
     impl FakeManager {
-        fn register_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, agent: OwnedObjectPath, capability: String) {
+        /// As BlueZ's own (`src/agent.c`, `register_agent`): a caller has one agent, a second registration is refused.
+        async fn register_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] connection: &zbus::Connection, agent: OwnedObjectPath, capability: String) -> Result<(), ManagerError> {
             let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-            self.calls.lock().unwrap().push((format!("RegisterAgent {} {capability}", agent.as_str()), sender));
+            let new = self.agents.lock().unwrap().insert(sender.clone());
+            let _ = self.calls.send((format!("RegisterAgent {} {capability}", agent.as_str()), sender));
+            if self.leaves {
+                connection.release_name(BLUEZ).await?;
+            }
+            if new { Ok(()) } else { Err(ManagerError::AlreadyExists("Already Exists".into())) }
         }
 
         fn request_default_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, agent: OwnedObjectPath) {
             let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-            self.calls.lock().unwrap().push((format!("RequestDefaultAgent {}", agent.as_str()), sender));
+            let _ = self.calls.send((format!("RequestDefaultAgent {}", agent.as_str()), sender));
         }
+    }
+
+    /// A connection that serves the fake manager and does not own BlueZ's name yet, with the calls the manager gets.
+    fn fake_bluez(address: &zbus::Address, leaves: bool) -> (Connection, mpsc::Receiver<Call>) {
+        let bluez = crate::dbus::connect_with_timeout(address, LONG).unwrap();
+        let (calls, told) = mpsc::channel();
+        bluez.object_server().at("/org/bluez", FakeManager { calls, agents: Mutex::default(), leaves }).unwrap();
+        (bluez, told)
     }
 
     /// A guard against a hang, never the thing waited for: a loaded machine may be this slow (the panel's own connection allows a call
     /// as long).
     const LONG: Duration = Duration::from_secs(120);
 
-    /// The backend's next event. A failure is told at the line that waited, and says whether the event was late or the backend ended.
+    /// The next event of the backend, or the next call of the fake BlueZ. A failure is told at the line that waited, and says whether
+    /// the event was late or its sender ended.
     #[track_caller]
-    fn next(rx: &mpsc::Receiver<BtEvent>) -> BtEvent {
+    fn next<T>(rx: &mpsc::Receiver<T>) -> T {
         match rx.recv_timeout(LONG) {
             Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout) => panic!("no event of the backend came in {LONG:?}"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the backend ended, no further event can come"),
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("no event came in {LONG:?}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the sender of the events ended, no further one can come"),
         }
     }
 
@@ -313,9 +350,7 @@ mod bus_tests {
     fn the_agent_is_registered_without_the_default_role_and_still_answers_the_panels_own_pairing() {
         let daemon = TestBus::start();
         let address: zbus::Address = daemon.address().parse().unwrap();
-        let bluez = crate::dbus::connect_with_timeout(&address, LONG).unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        bluez.object_server().at("/org/bluez", FakeManager { calls: Arc::clone(&calls) }).unwrap();
+        let (bluez, calls) = fake_bluez(&address, false);
         bluez.request_name(BLUEZ).unwrap();
         let panel = SystemBluez::on(crate::dbus::connect_with_timeout(&address, LONG).unwrap());
         let panel_name = panel.connection.unique_name().unwrap().to_string();
@@ -327,7 +362,7 @@ mod bus_tests {
             }
         };
         assert!(registered);
-        assert_eq!(*calls.lock().unwrap(), vec![(format!("RegisterAgent {AGENT_PATH} DisplayYesNo"), panel_name.clone())]);
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), vec![(format!("RegisterAgent {AGENT_PATH} DisplayYesNo"), panel_name.clone())]);
 
         // BlueZ asks the agent of the connection that called `Pair` (`agent_get(sender)`): the panel's
         let asker = bluez.clone();
@@ -342,6 +377,43 @@ mod bus_tests {
         };
         reply(Answer::Accept(String::new()));
         assert!(call.join().unwrap().is_ok(), "the menu's Confirm did not reach BlueZ");
-        assert!(!calls.lock().unwrap().iter().any(|(call, _)| call.starts_with("RequestDefaultAgent")), "the panel asked for the default role");
+        assert!(!calls.try_iter().any(|(call, _)| call.starts_with("RequestDefaultAgent")), "the panel asked for the default role");
+    }
+
+    /// BlueZ restarts while the panel registers its agent: the name goes to another owner before the first one answers. The panel hears
+    /// of it only when it watches the name from before the registration; watched from after it, the BlueZ that runs now had no agent
+    /// of the panel and refused every pairing the menu started.
+    #[test]
+    fn a_bluez_that_takes_the_name_during_the_registration_gets_the_agent_too() {
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let (first, first_calls) = fake_bluez(&address, true);
+        first.request_name(BLUEZ).unwrap();
+        let (second, second_calls) = fake_bluez(&address, false);
+        // without `DoNotQueue` the caller waits in the bus's queue and owns the name the moment the first gives it up
+        assert_eq!(second.request_name_with_flags(BLUEZ, RequestNameFlags::AllowReplacement.into()).unwrap(), RequestNameReply::InQueue);
+        let panel = SystemBluez::on(crate::dbus::connect_with_timeout(&address, LONG).unwrap());
+        let registration = (format!("RegisterAgent {AGENT_PATH} DisplayYesNo"), panel.connection.unique_name().unwrap().to_string());
+        let (events, _rx) = mpsc::channel();
+        std::thread::spawn(move || panel.subscribe(events).expect("subscribe"));
+        assert_eq!(next(&first_calls), registration);
+        assert_eq!(next(&second_calls), registration, "the BlueZ that owns the name now");
+    }
+
+    /// A BlueZ that appears between the watch of its name and the registration is registered at twice; it refuses the second call because
+    /// the agent is there, and the menu may pair.
+    #[test]
+    fn an_agent_bluez_already_has_is_a_registered_one() {
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let (bluez, calls) = fake_bluez(&address, false);
+        bluez.request_name(BLUEZ).unwrap();
+        let panel = crate::dbus::connect_with_timeout(&address, LONG).unwrap();
+        let (events, rx) = mpsc::channel();
+        for time in ["first", "second"] {
+            register_agent(&panel, &events);
+            assert!(matches!(next(&rx), BtEvent::Agent(true)), "the {time} registration");
+            assert!(next(&calls).0.starts_with("RegisterAgent "), "the {time} call");
+        }
     }
 }
