@@ -345,6 +345,52 @@ fn a_connection_that_cannot_be_made_again_ends_the_model() {
     assert_eq!((lost.subscriptions(), connections.load(Ordering::SeqCst)), (1, 2));
 }
 
+/// An open menu whose first subscription, on which the pairing agent was registered, has ended, and the restart is there: the first one,
+/// whose sender outlives its end, and the sender of the second.
+fn open_with_a_second_subscription() -> (Arc<Fake>, Menu, Live, mpsc::Sender<BtEvent>) {
+    let (fake, menu) = open(fixture());
+    wait_for(&menu, |snapshot| !snapshot.devices.is_empty());
+    let first = fake.take_subscription();
+    first.events.send(BtEvent::Agent(true)).unwrap();
+    wait_events_handled(&first.events, &menu);
+    first.end.send(()).unwrap();
+    fake.wait_subscriptions(2);
+    let second = fake.events();
+    (fake, menu, first, second)
+}
+
+/// The agent is an object on the connection of its subscription, and the next pairing goes through the connection of the newest one.
+/// The last word of the subscription before, that its agent is gone, came late and refused the pairing.
+#[test]
+fn an_older_subscription_does_not_take_the_agent_of_the_newest_away() {
+    let (fake, menu, first, second) = open_with_a_second_subscription();
+    second.send(BtEvent::Agent(true)).unwrap();
+    wait_events_handled(&second, &menu);
+    first.events.send(BtEvent::Agent(false)).unwrap();
+    wait_events_handled(&first.events, &menu);
+    // the pairing is not answered before the test ends: an answer handled together with the click would leave no snapshot of a busy device
+    let (_release, gate) = mpsc::channel();
+    *fake.hold_pair.lock().unwrap() = Some(gate);
+    menu.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    let asked = wait_for(&menu, |snapshot| !snapshot.busy.is_empty() || snapshot.status == BtStatus::AgentUnavailable);
+    assert_eq!(asked.status, BtStatus::None, "the newest subscription has its agent");
+    assert_eq!(wait_actions(&fake, 1)[0], BtAction::Device { path: "/org/bluez/hci0/Mouse".into(), method: DeviceMethod::Pair });
+}
+
+/// The other way round: the agent of the subscription before answers for nothing on the connection the pairing would go through.
+#[test]
+fn an_older_subscription_does_not_give_the_newest_an_agent() {
+    let (fake, menu, first, second) = open_with_a_second_subscription();
+    second.send(BtEvent::Agent(false)).unwrap();
+    wait_events_handled(&second, &menu);
+    first.events.send(BtEvent::Agent(true)).unwrap();
+    wait_events_handled(&first.events, &menu);
+    menu.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    let refused = wait_for(&menu, |snapshot| !snapshot.busy.is_empty() || snapshot.status == BtStatus::AgentUnavailable);
+    assert_eq!(refused.status, BtStatus::AgentUnavailable, "the pairing was asked, and no agent of its connection answers for it");
+    assert!(fake.actions().is_empty());
+}
+
 #[test]
 fn bluetooth_power_wish_ends_after_result_and_following_read() {
     let mut data = fixture();

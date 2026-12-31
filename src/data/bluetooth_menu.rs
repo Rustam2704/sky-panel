@@ -306,6 +306,7 @@ struct Worker {
     subscriber_retrying: bool,
     subscriber_failed: bool,
     prompt: Option<(BtPrompt, Option<ReplyFn>)>,
+    /// The pairing agent is registered on the connection of the newest subscription.
     agent: bool,
     scan_until: Option<Instant>,
 }
@@ -470,7 +471,11 @@ impl Worker {
                 self.agent = false;
                 self.restart_subscriber();
             }
-            Message::Event(_, BtEvent::Agent(registered)) => self.agent = registered,
+            Message::Event(number, BtEvent::Agent(registered)) => {
+                // the agent is an object on the connection of its subscription, and the next pairing goes through the newest one's: what
+                // an older or an ended subscription says of its agent is not about that pairing
+                if number == self.subscription && self.subscriber_active { self.agent = registered; }
+            }
             Message::Event(_, BtEvent::Prompt(prompt, reply)) => {
                 // `show_prompt`: a question still open is told it was replaced
                 self.answer(Answer::Replaced);
