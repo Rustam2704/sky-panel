@@ -1433,6 +1433,26 @@ mod tests {
         assert_eq!(p.accent, [0x0d, 0x8e, 0xcb, 255]);
         let q = Pal::from_theme("not json");
         assert_eq!(q.field, [0, 0, 0, 255]);
+        // each of these colours of the repo's theme equals its fallback: what tells a theme that was read from the fallbacks is a
+        // theme of other colours
+        let o = Pal::from_theme(
+            r##"{"surface": "#010203", "surface_raised": "#040506", "background": "#070809", "dim": "#0a0b0c",
+                "foreground": "#0d0e0f", "muted": "#101112", "accent": "#131415", "danger": "#161718", "light": "#191a1b"}"##,
+        );
+        assert_eq!(
+            [o.window, o.raised, o.field, o.border, o.fg, o.muted, o.accent, o.danger, o.light],
+            [
+                [1, 2, 3, 255],
+                [4, 5, 6, 255],
+                [7, 8, 9, 255],
+                [10, 11, 12, 255],
+                [13, 14, 15, 255],
+                [16, 17, 18, 255],
+                [19, 20, 21, 255],
+                [22, 23, 24, 255],
+                [25, 26, 27, 255],
+            ],
+        );
     }
 
     #[test]
