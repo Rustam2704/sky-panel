@@ -162,6 +162,36 @@ pub struct Spec<'a> {
     pub shadow: Option<&'a ShadowSet>,
 }
 
+/// Where a window stands with the compositor's configures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// none came yet: a picture now is a protocol error (`xdg_surface.unconfigured_buffer`)
+    New,
+    /// it has its place and picture, and waits for the configure of another size
+    Resizing,
+    Ready,
+}
+
+impl Placed {
+    /// Another size was asked for.
+    fn resized(self) -> Placed {
+        match self {
+            Placed::New => Placed::New,
+            Placed::Resizing | Placed::Ready => Placed::Resizing,
+        }
+    }
+
+    /// A picture of the window's size may go out now; else it goes with the configure.
+    fn takes_picture(self) -> bool {
+        self == Placed::Ready
+    }
+
+    /// The empty picture of a window that goes may go out now: it needs no new size, so it does not wait for one.
+    fn takes_last_picture(self) -> bool {
+        self != Placed::New
+    }
+}
+
 pub struct Win {
     pub which: Which,
     pub generation: u32,
@@ -179,7 +209,7 @@ pub struct Win {
     tail: i32,
     content: Option<Pixmap>,
     buffer: Option<Buffer>,
-    configured: bool,
+    placed: Placed,
 }
 
 fn positioner(env: &Env<'_>, anchor: (i32, i32), size: (i32, i32)) -> Option<wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner> {
@@ -230,7 +260,7 @@ impl Win {
         }
         spec.layer.get_popup(&popup);
         surface.commit();
-        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, shown: None, tail: 0, content: None, buffer: None, configured: false })
+        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, shown: None, tail: 0, content: None, buffer: None, placed: Placed::New })
     }
 
     pub fn surface(&self) -> &WlSurface {
@@ -240,7 +270,7 @@ impl Win {
     /// The picture to show; attached at once when the window is configured, else at the configure.
     pub fn set_content(&mut self, env: &mut Env<'_>, pixmap: Pixmap) {
         self.content = Some(pixmap);
-        if self.configured {
+        if self.placed.takes_picture() {
             self.attach(env);
         }
     }
@@ -265,15 +295,27 @@ impl Win {
             }
             s.destroy();
         }
-        self.shown = Some(0);
-        if let Some(empty) = self.content.as_ref().and_then(|pm| Pixmap::new(pm.width(), pm.height())) {
-            self.set_content(env, empty);
+        // a configure that still comes finds no picture to send
+        let Some(empty) = self.content.take().and_then(|pm| Pixmap::new(pm.width(), pm.height())) else { return };
+        if !self.placed.takes_last_picture() {
+            return;
         }
+        // the window's geometry and the size on the screen stay those of the picture that is up: the empty one covers exactly that
+        let Some(buffer) = buffer_of(env.pool, &empty) else { return };
+        if buffer.attach_to(&self.surface).is_err() {
+            return;
+        }
+        self.surface.damage_buffer(0, 0, empty.width() as i32, empty.height() as i32);
+        if let Some(blur) = &self.blur {
+            blur.set_blur_region(None);
+        }
+        self.surface.commit();
+        self.buffer = Some(buffer);
     }
 
     /// `xdg_surface.configure` (acknowledged): the picture goes out.
     pub fn configured(&mut self, env: &mut Env<'_>) {
-        self.configured = true;
+        self.placed = Placed::Ready;
         self.attach(env);
     }
 
@@ -323,7 +365,7 @@ impl Win {
         self.popup.reposition(&p, 0);
         p.destroy();
         if size_changed {
-            self.configured = false;
+            self.placed = self.placed.resized();
         }
         true
     }
@@ -616,6 +658,16 @@ mod tests {
     use super::*;
 
     const SCREEN: IRect4 = (0, 0, 2880, 1800);
+
+    #[test]
+    fn a_window_that_goes_sends_its_last_picture_also_while_it_waits_for_another_size() {
+        assert!(Placed::Ready.takes_picture() && Placed::Ready.takes_last_picture());
+        let resizing = Placed::Ready.resized();
+        assert!(!resizing.takes_picture(), "a picture of the new size waits for its configure");
+        assert!(resizing.takes_last_picture(), "the empty one does not");
+        // before the first configure a buffer is a protocol error, a resize in that time changes nothing about it
+        assert!(!Placed::New.resized().takes_picture() && !Placed::New.resized().takes_last_picture());
+    }
 
     #[test]
     fn the_dock_menu_hangs_below_the_slot_and_moves_in_at_the_right_edge() {
