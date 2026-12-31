@@ -282,6 +282,9 @@ pub(super) struct Worker {
     gone: Option<String>,
     /// Airplane mode remembers whether Bluetooth was on, to bring it back (`BLUETOOTH_WAS_ON`).
     bluetooth_was_on: bool,
+    /// The last airplane switch that called Bluetooth: its number, and [`Self::reads`] when it was answered (`None` before that).
+    /// Until a read has seen it ([`Self::unseen`]), `bluetooth_was_on` is newer than the read.
+    bluetooth_switch: Option<(u64, Option<u64>)>,
     /// The connected network whose details the menu shows (`WifiCommand::ShowSavedKey`).
     key_shown: Option<WifiRowKey>,
     key: KeyState,
@@ -330,6 +333,7 @@ impl Worker {
             action_error: None,
             gone: None,
             bluetooth_was_on: true,
+            bluetooth_switch: None,
             key_shown: None,
             key: KeyState::Idle,
             switching: None,
@@ -479,6 +483,9 @@ impl Worker {
                 if self.switching.is_some_and(|(n, _)| n == number) {
                     self.switching = None;
                 }
+                if let Some((_, answered)) = self.bluetooth_switch.as_mut().filter(|(n, _)| *n == number) {
+                    *answered = Some(self.reads);
+                }
                 if let Err(error) = result {
                     let (name, on) = match switching {
                         Switching::Wireless(on) => ("wireless", on),
@@ -600,7 +607,11 @@ impl Worker {
                 // `build_airplane_commands`: on = every radio and Bluetooth off; off = Wi-Fi on, and Bluetooth if it was on before
                 let actions = if on {
                     self.cancel_attempts();
-                    self.bluetooth_was_on = self.raw.bluetooth_powered == Some(true);
+                    // a read that has not seen the worker's own last Bluetooth call does not say what Bluetooth is now, and what is
+                    // remembered does: after an "off" it is on exactly when that brought it back, after an "on" nothing new is entered
+                    if self.bluetooth_switch.is_none_or(|(_, answered)| !self.unseen(answered)) {
+                        self.bluetooth_was_on = self.raw.bluetooth_powered == Some(true);
+                    }
                     let mut all = vec![NmAction::SetWireless(false), NmAction::SetWwan(false)];
                     if self.raw.bluetooth_powered.is_some() {
                         all.push(NmAction::SetBluetooth(false));
@@ -613,7 +624,11 @@ impl Worker {
                     }
                     all
                 };
-                self.switch(Switching::Airplane(on), actions);
+                let bluetooth = actions.iter().any(|a| matches!(a, NmAction::SetBluetooth(_)));
+                let number = self.switch(Switching::Airplane(on), actions);
+                if bluetooth {
+                    self.bluetooth_switch = Some((number, None));
+                }
             }
             WifiCommand::ShowSavedKey(key) => self.key_shown = key,
             WifiCommand::SetHotspot(wanted) => match hotspot::plan(&self.raw, wanted, hotspot::new_password) {
@@ -704,8 +719,8 @@ impl Worker {
         self.switches
     }
 
-    /// Send switch-like actions in order on their own thread; the first failure is the menu's error line.
-    fn switch(&mut self, switching: Switching, actions: Vec<NmAction>) {
+    /// Send switch-like actions in order on their own thread; the first failure is the menu's error line. The switch's number.
+    fn switch(&mut self, switching: Switching, actions: Vec<NmAction>) -> u64 {
         let number = self.switched(switching);
         let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
         thread::spawn(move || {
@@ -719,6 +734,7 @@ impl Worker {
             }
             let _ = tx.send(Message::Switched(number, switching, result));
         });
+        number
     }
 
     fn run_action(&mut self, action: NmAction) {

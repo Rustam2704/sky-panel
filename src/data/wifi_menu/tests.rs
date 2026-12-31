@@ -875,6 +875,105 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
     wait_for(&handle, |s| s.airplane == Some(false) && !s.wireless_enabled);
 }
 
+/// A worker driven by hand whose airplane switches are answered at once; NetworkManager is read only where a test says so.
+struct Airplane {
+    fake: Arc<Fake>,
+    messages: mpsc::Receiver<worker::Message>,
+    worker: worker::Worker,
+}
+
+impl Airplane {
+    /// The menu is open and Bluetooth is on.
+    fn new() -> Self {
+        let fake = Arc::new(Fake::new(NmData { bluetooth_powered: Some(true), ..fixture() }));
+        let (tx, messages) = mpsc::channel();
+        let mut worker = worker::Worker::new(fake.clone(), tx, Arc::default(), Box::new(|| {}), Duration::from_secs(60));
+        worker.handle(worker::Message::Menu(MenuState::Open));
+        worker.read();
+        Self { fake, messages, worker }
+    }
+    /// Move the switch; the answer of its calls, not yet handed to the worker.
+    fn ask(&mut self, on: bool) -> worker::Message {
+        self.worker.handle(worker::Message::Command(WifiCommand::SetAirplane(on)));
+        loop {
+            let message = self.messages.recv_timeout(Duration::from_secs(10)).expect("the switch was never answered");
+            if matches!(message, worker::Message::Switched(..)) {
+                return message;
+            }
+        }
+    }
+    fn switch(&mut self, on: bool) {
+        let answer = self.ask(on);
+        self.worker.handle(answer);
+    }
+    /// NetworkManager and BlueZ are read, with every radio on or off.
+    fn read(&mut self, on: bool) {
+        *self.fake.data.lock().unwrap() = NmData { wireless_enabled: on, bluetooth_powered: Some(on), ..fixture() };
+        self.worker.read();
+    }
+    /// "Off" is the last press: Bluetooth comes back with Wi-Fi.
+    fn assert_off_brings_bluetooth_back(mut self) {
+        let before = self.fake.actions().len();
+        self.switch(false);
+        let sent = self.fake.actions().split_off(before);
+        assert!(matches!(sent[..], [NmAction::SetWireless(true), NmAction::SetBluetooth(true)]), "Bluetooth was not switched on again; the calls sent: {}", sent.len());
+    }
+}
+
+/// Airplane mode entered again before a read has seen Bluetooth come back: the last read still says "off", but the worker has
+/// switched it on itself, and that is what the next "off" brings back.
+#[test]
+fn airplane_mode_entered_again_before_a_read_still_brings_bluetooth_back() {
+    let mut airplane = Airplane::new();
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.switch(false);
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.assert_off_brings_bluetooth_back();
+}
+
+/// The same with a read made while the calls of "off" are still on their way: it may be older than they are.
+#[test]
+fn a_read_during_the_airplane_switch_does_not_answer_for_bluetooth() {
+    let mut airplane = Airplane::new();
+    airplane.switch(true);
+    airplane.read(false);
+    let answer = airplane.ask(false);
+    airplane.read(false);
+    airplane.worker.handle(answer);
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.assert_off_brings_bluetooth_back();
+}
+
+/// "On" pressed twice before a read: the second press enters nothing, Bluetooth is what it was at the first.
+#[test]
+fn airplane_mode_switched_on_twice_before_a_read_brings_bluetooth_back() {
+    let mut airplane = Airplane::new();
+    airplane.switch(true);
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.assert_off_brings_bluetooth_back();
+}
+
+/// Once a read has seen the switch, the read says what Bluetooth is: one the person turned off themselves stays off.
+#[test]
+fn airplane_mode_leaves_a_bluetooth_that_was_turned_off_by_hand_off() {
+    let mut airplane = Airplane::new();
+    airplane.switch(true);
+    airplane.read(false);
+    airplane.switch(false);
+    *airplane.fake.data.lock().unwrap() = NmData { bluetooth_powered: Some(false), ..fixture() };
+    airplane.worker.read();
+    airplane.switch(true);
+    airplane.read(false);
+    let before = airplane.fake.actions().len();
+    airplane.switch(false);
+    let sent = airplane.fake.actions().split_off(before);
+    assert!(matches!(sent[..], [NmAction::SetWireless(true)]), "the calls sent: {}", sent.len());
+}
+
 /// The failed signal carries the reason even though the next disconnected signal resets it.
 #[test]
 fn a_failed_activation_keeps_its_reason_on_the_row() {
