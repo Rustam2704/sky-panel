@@ -6,7 +6,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,14 +18,22 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::zvariant::Value;
 
+/// The bound of every wait for an event: a guard against a hang, never a part of what a test asserts.
+const GUARD: Duration = Duration::from_secs(5);
+
 struct Item {
     json: String,
+    /// told each time the property is read (only the worker's `Get` reads it), for the test that listens
+    read: Option<Sender<()>>,
 }
 
 #[zbus::interface(name = "org.sky.Genmon.Item")]
 impl Item {
     #[zbus(property)]
     fn json(&self) -> String {
+        if let Some(read) = &self.read {
+            let _ = read.send(());
+        }
         self.json.clone()
     }
 }
@@ -55,12 +63,22 @@ struct FakeHelper {
 
 impl FakeHelper {
     fn start(d: &TestBus, json: &str, fail: bool) -> FakeHelper {
+        FakeHelper::serve(d, Item { json: json.into(), read: None }, fail)
+    }
+
+    /// A helper that also tells when its property is read.
+    fn start_telling_reads(d: &TestBus, json: &str) -> (FakeHelper, Receiver<()>) {
+        let (read, reads) = mpsc::channel();
+        (FakeHelper::serve(d, Item { json: json.into(), read: Some(read) }, false), reads)
+    }
+
+    fn serve(d: &TestBus, item: Item, fail: bool) -> FakeHelper {
         let memory = Memory { switches: Arc::default(), fail };
         let conn = Builder::address(d.address())
             .unwrap()
             .name(windowmemory::NAME)
             .unwrap()
-            .serve_at(windowmemory::DESKTOPS_PATH, Item { json: json.into() })
+            .serve_at(windowmemory::DESKTOPS_PATH, item)
             .unwrap()
             .serve_at(windowmemory::MEMORY_PATH, memory.clone())
             .unwrap()
@@ -200,26 +218,41 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
     wait_for("QueueSwitch to the new helper", || (!helper2.memory.switches.lock().unwrap().is_empty()).then_some(()));
 }
 
+/// 100 values in a row while the reply to the worker's `Get` is on its way: every value is shown once, in the order they were set, and the
+/// value of the reply, read before the first of them, is shown before them or not at all.
 // parity: STR-005
 #[test]
 fn a_get_reply_is_never_overtaken_by_an_older_signal() {
+    let value = |n: u32| format!(r#"{{"current":{{"A":{n}}}}}"#);
+    let (old, mark) = (value(0), value(101));
     let d = TestBus::start();
-    let helper = FakeHelper::start(&d, r#"{"current":{"A":1}}"#, false);
+    let (helper, reads) = FakeHelper::start_telling_reads(&d, &old);
     let (_client, rx) = worker(&d);
-    // 100 values in a row: whatever the worker delivers last must be the last one set (no stale overwrite)
+    // The worker subscribes before it asks: once its `Get` has read the property it hears every signal that follows. The reply is on
+    // its way from here on, sent or not yet sent.
+    reads.recv_timeout(GUARD).expect("the worker's Get reads the property");
     for n in 1..=100 {
-        helper.set(&format!(r#"{{"current":{{"A":{}}}}}"#, (n % 6) + 1));
+        helper.set(&value(n));
     }
-    let mut last = String::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(400)) {
-            Ok(Event::Desktops(t)) => last = t,
-            Ok(Event::Owner(_)) => {}
-            Err(_) => break,
+    helper.set(&mark);
+    let mut shown = Vec::new();
+    while shown.last() != Some(&mark) {
+        shown.push(next_desktops(&rx, "the values up to the mark"));
+    }
+    // the bus puts everything the helper sent before the loss of its name, so a late reply would come before `Owner(false)`
+    drop(helper);
+    loop {
+        match rx.recv_timeout(GUARD).expect("the helper's loss is reported") {
+            Event::Owner(false) => break,
+            Event::Owner(true) => {}
+            Event::Desktops(late) => panic!("shown after the last value set: {late}"),
         }
     }
-    assert_eq!(last, r#"{"current":{"A":5}}"#, "the last value set (n = 100 -> 100 % 6 + 1 = 5)");
+    if shown.first() == Some(&old) {
+        shown.remove(0);
+    }
+    let set: Vec<String> = (1..=101).map(value).collect();
+    assert_eq!(shown, set, "each value set, once and in its order");
 }
 
 /// A service reads the value of a `Get` at one moment and sends the reply at a later one; a change made in between is signalled before
