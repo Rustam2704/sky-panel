@@ -926,6 +926,13 @@ impl Surfaces {
                 let acts = self.model.enter(who, has_text);
                 self.run(acts, cx);
             }
+            TipChange::Text { panel, key, text } => {
+                // the timers are left alone: a tooltip on the screen is drawn again or hidden, one that waits shows this text when it fires
+                if let Some(tip) = self.tray_tips.get_mut(&Owner { panel, key: tray_owner_key(&key) }) {
+                    tip.text = text;
+                    self.follow(cx);
+                }
+            }
             TipChange::Leave { panel, key } => {
                 let who = Owner { panel, key: tray_owner_key(&key) };
                 if self.hover.as_ref() == Some(&who) {

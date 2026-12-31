@@ -137,6 +137,44 @@ fn change_cells(grid: &mut Grid, held: &mut Held, wheel: &mut Wheel, keys: &[Str
     out
 }
 
+/// The tooltip of a cell: its item, its rectangle (none while the popup has no place yet) and the item's lines.
+struct CellTip {
+    key: String,
+    anchor: Option<(i32, i32, i32, i32)>,
+    text: String,
+}
+
+/// What the tooltip was told last about the cell under the pointer: the item and its text.
+#[derive(Default)]
+struct ToldTip(Option<(String, String)>);
+
+impl ToldTip {
+    /// The pointer was on the item `before` and is on `now` (it moved, or the items changed under it). Another item: the old one's leave
+    /// and the new one's enter. The same item: its text when it is not the one told last; that is no hover, so the delay of a tooltip
+    /// that waits goes on.
+    fn change(&mut self, panel: u32, before: Option<&str>, now: Option<CellTip>) -> Vec<TipChange> {
+        if let Some(tip) = now.as_ref().filter(|tip| before == Some(tip.key.as_str())) {
+            return self.text(panel, tip).into_iter().collect();
+        }
+        let mut out = Vec::new();
+        if let Some(key) = before {
+            self.0 = None;
+            out.push(TipChange::Leave { panel, key: key.to_string() });
+        }
+        if let Some(CellTip { key, anchor: Some(anchor), text }) = now {
+            self.0 = Some((key.clone(), text.clone()));
+            out.push(TipChange::Enter { panel, key, anchor, text });
+        }
+        out
+    }
+
+    fn text(&mut self, panel: u32, tip: &CellTip) -> Option<TipChange> {
+        let (_, told) = self.0.as_mut().filter(|(key, told)| *key == tip.key && *told != tip.text)?;
+        told.clone_from(&tip.text);
+        Some(TipChange::Text { panel, key: tip.key.clone(), text: tip.text.clone() })
+    }
+}
+
 struct GridPopup {
     panel: u32,
     surface: PopupSurface,
@@ -148,6 +186,7 @@ struct GridPopup {
     /// where the compositor put the popup (`xdg_popup.configure`), in the panel window's logical px: the tooltip anchors need it
     placed: Option<(i32, i32, i32, i32)>,
     wheel: Wheel,
+    tip: ToldTip,
 }
 
 struct MenuPopup {
@@ -260,6 +299,8 @@ pub enum TipChange {
     /// the pointer is on a cell with an item: `anchor` = the cell's rectangle in the PANEL window's logical px (the popup's configured
     /// position + the cell), `text` = the lines of the tooltip (`tip_text`), empty for an item without any text
     Enter { panel: u32, key: String, anchor: (i32, i32, i32, i32), text: String },
+    /// the item under a still pointer has other lines now (empty = none any more): no hover, its tooltip only follows
+    Text { panel: u32, key: String, text: String },
     /// the pointer left that cell (or the grid closed under it)
     Leave { panel: u32, key: String },
     /// a press on the grid: `ToolTipArea` hides the dialog on a press
@@ -559,7 +600,7 @@ impl TrayCtl {
         let grab = env.seat.as_ref().map(|s| (s, self.serial));
         let surface = PopupSurface::create(&globals, env.qh, id, Parent::Layer(layer), size, &place, scale120, grab);
         log::info("tray-popup", &[("state", "open"), ("panel", &panel.to_string()), ("cells", &keys.len().to_string()), ("size", &format!("{}x{}", size.0, size.1)), ("at", &format!("{},{}", place.anchor_rect.0, geometry::HEIGHT))]);
-        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, wheel: Wheel::default() });
+        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, wheel: Wheel::default(), tip: ToldTip::default() });
         true
     }
 
@@ -598,24 +639,24 @@ impl TrayCtl {
     }
 
     /// The tooltip facts of a hover change from cell `before` to cell `now` (`ToolTipArea`: the old area's leave, the new one's enter).
-    fn tip_changes(&self, before: Option<usize>, now: Option<usize>) -> Vec<TipChange> {
-        let Some(g) = self.grid.as_ref() else { return Vec::new() };
+    fn tip_changes(&mut self, before: Option<usize>, now: Option<usize>) -> Vec<TipChange> {
         if before == now {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        if let Some(key) = before.and_then(|c| g.grid.key_at(c)) {
-            out.push(TipChange::Leave { panel: g.panel, key: key.to_string() });
-        }
-        if let (Some(c), Some(placed)) = (now, g.placed)
-            && let Some(key) = g.grid.key_at(c)
-        {
+        let before = before.and_then(|c| self.grid.as_ref()?.grid.key_at(c)).map(str::to_string);
+        self.tip_moved(before.as_deref(), now)
+    }
+
+    /// The tooltip facts when the pointer was on the item `before` and is on the cell `now`, whatever item that holds.
+    fn tip_moved(&mut self, before: Option<&str>, now: Option<usize>) -> Vec<TipChange> {
+        let Some(g) = self.grid.as_mut() else { return Vec::new() };
+        let tip = now.and_then(|c| {
+            let key = g.grid.key_at(c)?;
             let (x, y, w, h) = g.grid.cell_rect(c);
-            let anchor = (placed.0 + x.round() as i32, placed.1 + y.round() as i32, w.round() as i32, h.round() as i32);
-            let text = self.items.get(key).map(tip_text).unwrap_or_default();
-            out.push(TipChange::Enter { panel: g.panel, key: key.to_string(), anchor, text });
-        }
-        out
+            let anchor = g.placed.map(|p| (p.0 + x.round() as i32, p.1 + y.round() as i32, w.round() as i32, h.round() as i32));
+            Some(CellTip { key: key.to_string(), anchor, text: self.items.get(key).map(tip_text).unwrap_or_default() })
+        });
+        g.tip.change(g.panel, before, tip)
     }
 
     /// R-16: the panel (its output) is going away: the grid and the menu hung from its layer surface go first, the child before the
@@ -746,10 +787,10 @@ impl TrayCtl {
             let (c, shape) = change_cells(&mut g.grid, &mut g.held, &mut g.wheel, &keys);
             changed |= c;
             grew = shape == Shape::Grown;
-            // the item under a still pointer went away: its tooltip goes with it, and one that took its cell shows its own
-            if let Some((cell, key)) = hovered.filter(|(cell, key)| g.grid.key_at(*cell) != Some(key)) {
-                tips.push(TipChange::Leave { panel: g.panel, key });
-                tips.extend(self.tip_changes(None, Some(cell)));
+            // the item under a still pointer went away: its tooltip goes with it, and one that took its cell shows its own; an item that
+            // stayed may have another text
+            if let Some((cell, key)) = hovered {
+                tips = self.tip_moved(Some(&key), Some(cell));
             }
         }
         if grew {
@@ -1657,6 +1698,28 @@ mod tests {
         assert_eq!(grid.key_at(0), Some("a"));
         assert_eq!(scroll_delta(&mut wheel.v, 0.5), Some(120));
         assert_eq!(scroll_delta(&mut wheel.h, 0.5), Some(120));
+    }
+
+    #[test]
+    fn a_new_text_of_the_item_under_a_still_pointer_is_told_once_and_as_no_hover() {
+        let anchor = (10, 47, 36, 36);
+        let tip = |key: &str, text: &str| Some(CellTip { key: key.into(), anchor: Some(anchor), text: text.into() });
+        let enter = |key: &str, text: &str| TipChange::Enter { panel: 1, key: key.into(), anchor, text: text.into() };
+        let leave = |key: &str| TipChange::Leave { panel: 1, key: key.into() };
+        let text = |key: &str, text: &str| TipChange::Text { panel: 1, key: key.into(), text: text.into() };
+        let mut told = ToldTip::default();
+        assert_eq!(told.change(1, None, tip("a", "3 unread")), [enter("a", "3 unread")]);
+        assert_eq!(told.change(1, Some("a"), tip("a", "3 unread")), [], "the items changed, this text did not");
+        assert_eq!(told.change(1, Some("a"), tip("a", "4 unread")), [text("a", "4 unread")]);
+        assert_eq!(told.change(1, Some("a"), tip("a", "4 unread")), [], "told once");
+        assert_eq!(told.change(1, Some("a"), tip("a", "")), [text("a", "")], "an emptied text is told too");
+        // another item in the cell, or the pointer on another cell: the leave and the enter
+        assert_eq!(told.change(1, Some("a"), tip("b", "Steam")), [leave("a"), enter("b", "Steam")]);
+        assert_eq!(told.change(1, Some("b"), None), [leave("b")]);
+        // an item under the pointer before the popup had a place was never told: its text is no news of a tooltip
+        let unplaced = Some(CellTip { key: "a".into(), anchor: None, text: "3 unread".into() });
+        assert_eq!(told.change(1, None, unplaced), []);
+        assert_eq!(told.change(1, Some("a"), tip("a", "4 unread")), []);
     }
 
     fn data(id: &str, key: &str) -> Box<ItemData> {

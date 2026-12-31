@@ -669,6 +669,21 @@ mod tests {
         assert_eq!(follow(None, "Battery: 43%"), Follow::Keep);
     }
 
+    /// A tray cell's text changes under a still pointer (`TipChange::Text`: the stored text, then `follow`).
+    #[test]
+    fn a_new_text_redraws_a_shown_owner_and_leaves_the_timer_of_a_waiting_one() {
+        let mut m = TipModel::new(DELAY_MS);
+        let mut w = TipWindow::new();
+        assert_eq!(m.enter(who("steam"), true), vec![Act::ArmShow(700)]);
+        assert_eq!(follow(w.shown(), "4 unread"), Follow::Keep, "it only waits: no second timer, no early show");
+        assert_eq!(m.show_fired(who("steam")), vec![Act::CancelHide, Act::Show(who("steam"))]);
+        m.shown();
+        w.shown = Some((who("steam"), "4 unread".to_string()));
+        assert_eq!(follow(w.shown(), "5 unread"), Follow::Redraw(who("steam")));
+        assert_eq!(follow(w.shown(), ""), Follow::Empty(who("steam")));
+        assert_eq!(m.text_emptied(&who("steam")), vec![Act::CancelHide, Act::Hide], "at once, not after 200 ms");
+    }
+
     // parity: TIP-001
     #[test]
     fn the_first_show_waits_for_the_delay_and_leaving_cancels_it() {
