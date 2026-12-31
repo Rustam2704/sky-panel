@@ -66,6 +66,9 @@ pub(super) enum Message {
     ScanDone { device: String, asked: Instant, result: Result<String, String> },
     /// NetworkManager answered GetSecrets for this profile: the key, or none.
     SavedKey { connection: String, result: Result<Option<String>, String> },
+    /// A test's question ([`WifiHandle::settled`]).
+    #[cfg(test)]
+    Settled { held: usize, asker: mpsc::Sender<()> },
 }
 
 #[derive(Clone)]
@@ -257,6 +260,16 @@ impl WifiHandle {
     pub fn new_with_timeout(bus: Arc<dyn NmBus>, wake: Box<dyn Fn() + Send>, timeout: Duration) -> Self {
         Self::connecting(move || Ok(bus), wake, timeout)
     }
+
+    /// The answer comes when every message sent to the model before this question is handled; every call those messages started has
+    /// reached the bus and its answer is handled, except the `held` calls the test itself keeps unanswered; the read of that turn is
+    /// made and its snapshot is published. (A signal comes to the model by another thread: it may still be on its way.)
+    #[cfg(test)]
+    pub(super) fn settled(&self, held: usize) -> mpsc::Receiver<()> {
+        let (asker, answer) = mpsc::channel();
+        let _ = self.tx.send(Message::Settled { held, asker });
+        answer
+    }
 }
 
 /// A failure as the worker keeps it: with whether the menu was open when it happened (and has stayed open since).
@@ -331,6 +344,12 @@ pub(super) struct Worker {
     switches: u64,
     subscriber_active: bool,
     subscriber_retrying: bool,
+    /// Calls handed to another thread and not yet answered (each is answered by exactly one message).
+    #[cfg(test)]
+    in_flight: usize,
+    /// The tests' questions that wait for their number of `in_flight` ([`WifiHandle::settled`]).
+    #[cfg(test)]
+    settled: Vec<(usize, mpsc::Sender<()>)>,
 }
 
 impl Worker {
@@ -378,6 +397,10 @@ impl Worker {
             switches: 0,
             subscriber_active: false,
             subscriber_retrying: false,
+            #[cfg(test)]
+            in_flight: 0,
+            #[cfg(test)]
+            settled: Vec::new(),
         }
     }
 
@@ -400,6 +423,17 @@ impl Worker {
             self.user_scans.retain(|d| in_flight.contains(d) || wait.contains_key(d));
             if self.menu == MenuState::Open && (self.scan_now || Instant::now() >= self.next_scan) { self.scan(); }
             self.publish();
+            #[cfg(test)]
+            self.answer_settled();
+        }
+    }
+
+    /// The end of a turn, its snapshot published: answer the questions whose calls are the only ones left.
+    #[cfg(test)]
+    fn answer_settled(&mut self) {
+        let in_flight = self.in_flight;
+        for (_, asker) in self.settled.extract_if(.., |(held, _)| *held == in_flight) {
+            let _ = asker.send(());
         }
     }
 
@@ -491,6 +525,10 @@ impl Worker {
             }
             Message::Command(command) => self.command(command),
             Message::Done { device, key, generation, result } => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 if self.generations.get(&device).copied() == Some(generation) {
                     self.pending.remove(&key);
                     self.pending_by_device.remove(&device);
@@ -518,6 +556,10 @@ impl Worker {
                 self.changed = true;
             }
             Message::Switched(number, switching, result) => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 if self.switching.is_some_and(|(n, _)| n == number) {
                     self.switching = None;
                 }
@@ -540,6 +582,10 @@ impl Worker {
                 self.changed = true;
             }
             Message::Ran(action, result) => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 if let Err(error) = result {
                     log::error("wifi-menu", &[("state", "action-failed"), ("action", action), ("error", &error)]);
                     self.action_error = Some(error);
@@ -547,6 +593,10 @@ impl Worker {
                 self.changed = true;
             }
             Message::ScanDone { device, asked, result } => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 self.scan_in_flight.remove(&device);
                 match result {
                     // the scan was asked at its request, and the last read may already show it over (its answer can come after the
@@ -574,6 +624,10 @@ impl Worker {
                 }
             }
             Message::SavedKey { connection, result } => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 // the answer of the request still wanted; one that comes after the details closed is dropped with its key
                 if self.key != KeyState::Asking(connection.clone()) {
                     return;
@@ -590,6 +644,8 @@ impl Worker {
                     }
                 };
             }
+            #[cfg(test)]
+            Message::Settled { held, asker } => self.settled.push((held, asker)),
         }
     }
 
@@ -614,6 +670,10 @@ impl Worker {
             let result = bus.security_secrets(&connection).map(|secrets| secret_value(&secrets, &name));
             let _ = tx.send(Message::SavedKey { connection, result });
         });
+        #[cfg(test)]
+        {
+            self.in_flight += 1;
+        }
     }
 
     /// A device whose scan was refused has left a connection attempt or become available (disconnected, activated, failed): it
@@ -789,7 +849,13 @@ impl Worker {
     /// what the call would have answered, ends it here with an error the menu shows, and the user's command is no longer pending, nor
     /// the switch in progress.
     fn submit(&mut self, job: Job) {
-        let Err(mpsc::SendError(job)) = self.jobs.send(job) else { return };
+        let Err(mpsc::SendError(job)) = self.jobs.send(job) else {
+            #[cfg(test)]
+            {
+                self.in_flight += 1;
+            }
+            return;
+        };
         let error = "The call to NetworkManager could not be sent".to_string();
         log::error("wifi-menu", &[("state", "executor-gone"), ("error", &error)]);
         match job {
@@ -1227,6 +1293,10 @@ impl Worker {
                     let result = bus.action(NmAction::RequestScan { device: path.clone() });
                     let _ = tx.send(Message::ScanDone { device: path, asked: now, result });
                 });
+                #[cfg(test)]
+                {
+                    self.in_flight += 1;
+                }
             }
         }
         self.next_scan = scheduled;

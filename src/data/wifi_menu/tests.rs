@@ -200,6 +200,8 @@ struct Fake {
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
 impl Fake {
+    /// The device of the marker signal ([`Fake::wait_events_handled`]): no data holds it.
+    const NO_DEVICE: &str = "/D/none";
     /// `networkmodel.cpp:202-228`: seed the fake read-only model.
     fn new(data: NmData) -> Self {
         Self {
@@ -275,7 +277,7 @@ impl Fake {
     fn state(&self, data: NmData, new: u32, old: u32, reason: u32) {
         *self.data.lock().unwrap() = data;
         let event = self.event();
-        let asked = self.activating_asked.0.lock().unwrap().len();
+        let asked = self.activating_asked.0.lock().unwrap().iter().filter(|device| *device != Self::NO_DEVICE).count();
         event.send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
         // at prepare the worker asks which profile is activating. NetworkManager holds that answer for the whole activation; the
         // fake's lasts until the test's next step, which therefore waits for the question (a row reads "connecting" before it)
@@ -309,9 +311,9 @@ impl Fake {
         *self.scans_seen.1.wait_timeout_while(seen, Duration::from_secs(10), |seen| *seen < n).unwrap().0
     }
     /// Block until the worker has asked `n` times which profile a device is activating (it asks when it handles a state event);
-    /// the bound only turns a missing question into a failure.
+    /// the bound only turns a missing question into a failure. The question that a marker signal leaves is not one of them.
     fn wait_activating_asked(&self, n: usize) {
-        self.wait_asked_of(n, |_| true);
+        self.wait_asked_of(n, |device| device != Self::NO_DEVICE);
     }
     /// The same for the questions about the devices `which` picks.
     fn wait_asked_of(&self, n: usize, which: impl Fn(&str) -> bool) {
@@ -331,10 +333,9 @@ impl Fake {
     /// The marker also leaves the device `/D/none` at state 40 in the worker's `device_states` for the rest of the test; the worker
     /// reads that map only by the device of an attempt, and no attempt is ever made on this device.
     fn wait_events_handled(&self) {
-        const NO_DEVICE: &str = "/D/none";
-        let asked = self.activating_asked.0.lock().unwrap().iter().filter(|device| *device == NO_DEVICE).count();
-        self.event().send(NmEvent::DeviceState { device: NO_DEVICE.into(), new: 40, old: 30, reason: 0 }).unwrap();
-        self.wait_asked_of(asked + 1, |device| device == NO_DEVICE);
+        let asked = self.activating_asked.0.lock().unwrap().iter().filter(|device| *device == Self::NO_DEVICE).count();
+        self.event().send(NmEvent::DeviceState { device: Self::NO_DEVICE.into(), new: 40, old: 30, reason: 0 }).unwrap();
+        self.wait_asked_of(asked + 1, |device| device == Self::NO_DEVICE);
     }
     /// Block until a `read` answered with the first device's `last_scan_ms` equal to `age`.
     fn wait_read_with_scan_age(&self, age: i64) {
@@ -504,6 +505,19 @@ fn wait_actions(fake: &Fake, count: usize) -> Vec<NmAction> {
         panic!("action count was {}", fake.actions().len());
     }
     fake.actions()
+}
+/// Every message sent to the model before this is handled, and every call it started is answered, except the `held` calls of the test.
+fn calls_ended(menu: &Menu, held: usize) {
+    menu.settled(held).recv_timeout(Duration::from_secs(10)).expect("the model's calls did not end");
+}
+/// The same after every signal sent before this: the signals come to the model by another thread than the question, so they go first.
+fn settled(fake: &Fake, menu: &Menu) {
+    settled_holding(fake, menu, 0);
+}
+/// [`settled`] while the test keeps `held` calls unanswered.
+fn settled_holding(fake: &Fake, menu: &Menu, held: usize) {
+    fake.wait_events_handled();
+    calls_ended(menu, held);
 }
 
 /// `appletproxymodel.cpp:27-124`: active, saved, timestamp, signal, filter.
