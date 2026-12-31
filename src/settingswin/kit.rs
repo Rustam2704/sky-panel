@@ -1607,7 +1607,11 @@ mod tests {
     }
 
     fn pass(rig: &mut Rig, pm: &mut Pixmap, gst: &mut GuiState, dpr: f64, mode: Mode, a: &App) {
-        let (w, h) = win_px(dpr);
+        pass_sized(rig, pm, gst, win_px(dpr), dpr, mode, a);
+    }
+
+    /// A pass of a window of `w` x `h` device px, whatever its scale.
+    fn pass_sized(rig: &mut Rig, pm: &mut Pixmap, gst: &mut GuiState, (w, h): (u32, u32), dpr: f64, mode: Mode, a: &App) {
         let mut g = Gui::new(&mut rig.ui, pm, gst, &rig.pal, Pass { dpr, ev: None, mods: Mods::default(), paint: true });
         g.set_window(w, h);
         g.set_mode(mode);
@@ -1937,9 +1941,9 @@ mod tests {
         gst.forget_frame();
         pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Record, &a);
         assert!(gst.take_damage(4).is_none(), "forget_frame drops the previous frame");
-        // another scale is not comparable
-        pass(&mut rig, &mut pm, &mut gst, 1.0, Mode::Record, &a);
-        assert!(gst.take_damage(4).is_none());
+        // another scale is not comparable: the window keeps its size in device px, so the scale alone differs from the previous frame
+        pass_sized(&mut rig, &mut pm, &mut gst, (w, h), 1.0, Mode::Record, &a);
+        assert!(gst.take_damage(4).is_none(), "a frame of another scale was compared with the previous one");
     }
 
     #[test]
