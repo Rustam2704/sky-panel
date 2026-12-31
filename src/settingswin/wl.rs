@@ -1379,11 +1379,6 @@ impl Win {
 
     fn pass(&mut self, i: usize, ev: Option<Ev>, phys: Option<char>, paint: bool) {
         let s = &mut self.surfs[i];
-        // the pointer (or its device) is gone: a held button cannot be released here any more, so it is not held (every leave path,
-        // pointer leave, capability removed, touch cancelled, comes through this one event)
-        if matches!(ev, Some(Ev::Leave)) {
-            s.gst.down = false;
-        }
         let dpr = s.dpr();
         let win = Rect::new(0.0, 0.0, f64::from(s.size.0), f64::from(s.size.1));
         let mut gui = Gui::new(&mut self.ui, &mut s.pm, &mut s.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
