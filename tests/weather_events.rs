@@ -102,8 +102,18 @@ fn wait_for(rx: &Receiver<Snapshot>, secs: f64, pred: impl Fn(&Snapshot) -> bool
     }
 }
 
-fn quiet(rx: &Receiver<Snapshot>, ms: u64) -> bool {
-    rx.recv_timeout(Duration::from_millis(ms)).is_err()
+/// Returns when the worker has looked at everything the test did before the call and has done all it wanted to do about it: what it told is
+/// in the channel, what it requested is counted. A question is answered inside the turn that takes it, before that turn decides on a
+/// request. The turn of the first answer may have read the clock and the files before the test's last change; the second answer is given in
+/// a turn that began after it, and the third one says that this turn is over, with its request. A turn that ends the wait after a failure
+/// (`Handle::back_online`) leaves the request to the next one: there the test calls this twice.
+///
+/// The questions wake the worker and call `Source::placed`: this is no proof of a wake, and not for a test that counts the calls.
+fn looked(paths: &Paths) {
+    for nth in ["first", "second", "third"] {
+        let answer = weather::follow_zone(paths).expect("a running worker").recv_timeout(Duration::from_secs_f64(HANG_GUARD));
+        assert!(answer.is_ok(), "the {nth} look of the worker did not come: {answer:?}");
+    }
 }
 
 #[test]
@@ -121,7 +131,8 @@ fn no_cache_one_fetch_then_fresh_and_quiet() {
     let text = std::fs::read_to_string(&paths.cache).expect("cache");
     assert!(text.contains(r#""fetched": "#) && text.contains(r#"{"current": {"#), "{text}"); // parity: D2-133
     assert!(paths.lock.exists() && !paths.retry.exists());
-    assert!(quiet(&rx, 400), "fresh: nothing more to say");
+    looked(&paths);
+    assert!(rx.try_recv().is_err(), "fresh: nothing more to say");
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "fresh for 15 minutes: no second request"); // parity: D2-157
     h.stop();
 }
@@ -137,7 +148,8 @@ fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
     assert_eq!(retry["delay"], 15); // parity: D2-151
     let next = retry["next"].as_f64().expect("next");
     assert!((next - weather::wall_now() - 900.0).abs() < 5.0, "next = now + 15 min: {next}");
-    assert!(quiet(&rx, 500));
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "backoff: no second request");
     h.stop();
 }
@@ -155,13 +167,16 @@ fn the_internet_coming_back_ends_the_wait() {
     *fake.answer.lock().unwrap() = Some(body(7.0));
     *clock.lock().unwrap() += 60.0;
     h.nudge();
-    assert!(quiet(&rx, 200), "another reason to look at the files does not end the wait");
+    looked(&paths);
+    assert!(rx.try_recv().is_err(), "another reason to look at the files does not end the wait");
     h.back_online(None);
     assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     *clock.lock().unwrap() += 60.0;
     h.back_online(None);
-    assert!(quiet(&rx, 200));
+    looked(&paths);
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "the reading is a minute old");
 }
 
@@ -177,25 +192,23 @@ fn a_failure_after_the_internet_came_back_waits_a_minute() {
     let c = Arc::clone(&clock);
     let (h, rx) = start(&paths, &fake, Arc::new(move || *c.lock().unwrap()));
     assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
-    assert!(quiet(&rx, 200));
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "the wait of the time without the internet");
     let retry = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
     let asked = |n: usize| {
-        let end = Instant::now() + Duration::from_secs(5);
-        while fake.calls.load(Ordering::SeqCst) < n || !retry()["online"].is_null() {
-            assert!(Instant::now() < end, "request {n} did not come: {}", retry());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(fake.calls.load(Ordering::SeqCst), n);
+        looked(&paths);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n, "request {n}: {}", retry());
+        assert!(retry()["online"].is_null(), "request {n} failed: {}", retry());
     };
     h.back_online(None);
+    looked(&paths);
     asked(1);
     for (n, minutes) in [(2, 1), (3, 2), (4, 4)] {
         assert_eq!((retry()["delay"].as_i64(), retry()["next"].as_f64()), (Some(minutes), Some(*clock.lock().unwrap() + minutes as f64 * 60.0)));
         *clock.lock().unwrap() += minutes as f64 * 60.0 - 1.0;
         h.nudge();
-        std::thread::sleep(Duration::from_millis(100));
+        looked(&paths);
         assert_eq!(fake.calls.load(Ordering::SeqCst), n - 1, "not before its time");
         *clock.lock().unwrap() += 1.0;
         h.nudge();
@@ -221,7 +234,9 @@ fn a_lost_ping_does_not_end_the_wait_of_an_earlier_failure() {
     let (h, rx) = start(&paths, &fake, Arc::new(move || now));
     assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
     h.back_online(Some(now - 2.0));
-    assert!(quiet(&rx, 200), "the note does not blink");
+    looked(&paths);
+    looked(&paths);
+    assert!(rx.try_recv().is_err(), "the note does not blink");
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_to_string(&paths.retry).expect("retry"), record);
     // the same failure inside the gap is the gap's
@@ -244,7 +259,9 @@ fn the_return_ends_the_wait_of_a_failure_beside_a_fresh_reading() {
     assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
     h.back_online(Some(now - 30.0));
     assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
-    assert!(quiet(&rx, 200));
+    looked(&paths);
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     h.stop();
 }
@@ -261,14 +278,16 @@ fn a_request_of_the_menu_that_fails_after_the_return_is_the_gaps() {
     let lock = std::fs::File::create(&paths.lock).expect("lock");
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).expect("flock");
     h.back_online(Some(now - 30.0));
-    assert!(quiet(&rx, 200));
+    looked(&paths);
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     put(&paths.retry, &format!(r#"{{"delay": 15, "next": {}}}"#, weather::wall_now() + 900.0));
     drop(lock);
-    let end = Instant::now() + Duration::from_secs(5);
-    while !std::fs::read_to_string(&paths.retry).expect("retry").contains("online") {
-        assert!(Instant::now() < end, "the wait stayed");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // the menu's failure wakes the worker by itself: `looked`, which wakes it too, comes after that
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.offline).is_some(), "the failure was not noticed");
+    looked(&paths);
+    looked(&paths);
+    assert!(std::fs::read_to_string(&paths.retry).expect("retry").contains("online"), "the wait stayed");
     h.stop();
 }
 
@@ -454,7 +473,8 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     let fake = Fake::new(Some(body(7.0)));
     let (h, rx) = start(&paths, &fake, real_now());
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
-    assert!(quiet(&rx, 500));
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "a fetch is running elsewhere: no request"); // parity: D2-154
     put(&paths.cache, &cache_text(21.0, weather::wall_now()));
     drop(holder);
@@ -462,14 +482,17 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     h.stop();
 
-    // it dies without a result: the lock let go wakes us and we fetch
+    // it dies without a result: the lock let go wakes us and we fetch. It dies after the worker looked at the lock (the look opens the file
+    // for reading and closes it), and nothing but the end of the lock wakes the worker after that
     let (_dir, paths) = sandbox("lock-dies");
     let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    let looks = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_NOWRITE);
     let fake = Fake::new(Some(body(8.0)));
     let (h, rx) = start(&paths, &fake, real_now());
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
-    assert!(quiet(&rx, 300));
+    assert!(looks.wait(), "the worker looked at the lock");
+    assert!(rx.try_recv().is_err());
     drop(holder);
     let got = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8));
     // 0 requests: the wake was lost; 1: it came, only late
@@ -692,7 +715,8 @@ fn a_clock_jump_and_nudge_reevaluate_the_deadlines() {
     let fake = Fake::new(Some(body(13.0)));
     let (h, rx) = start(&paths, &fake, now);
     rx.recv_timeout(Duration::from_secs(2)).expect("first");
-    assert!(quiet(&rx, 300));
+    looked(&paths);
+    assert!(rx.try_recv().is_err());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     *jump.lock().expect("lock") = 200.0; // suspend: the wall clock is 200 s ahead of the monotonic timeout
     h.nudge();
