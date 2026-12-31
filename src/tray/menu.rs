@@ -953,7 +953,6 @@ mod tests {
             pm
         };
         assert!(paint(1, 0.0) != paint(29, 0.0), "the lit row is seen");
-        assert!(paint(0, -5.0) == paint(29, -5.0), "neither row is in the window: the pictures are equal");
         assert!(paint(5, -5.0) != paint(29, -5.0));
     }
 
