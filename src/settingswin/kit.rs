@@ -455,6 +455,11 @@ pub struct Gui<'a> {
     pub face: Option<(String, f64)>,
     origin: (f64, f64),
     clip: Rect,
+    /// inside a [`layer`](Self::layer) `GuiState::pointer` is moved into what the layer holds; this is the pointer in the window, where
+    /// the popups are (`None` = outside every layer: `GuiState::pointer` itself)
+    window_pointer: Option<(f64, f64)>,
+    /// the pointer is beside what the layer in progress (or one around it) shows: nothing in the layer is hit
+    beside_layer: bool,
     consumed: bool,
     /// popups queued by this pass, drawn by `draw_popups` after everything else
     pub popups: Vec<super::fields::PopupDraw>,
@@ -557,6 +562,8 @@ impl<'a> Gui<'a> {
             face: None,
             origin: (0.0, 0.0),
             clip,
+            window_pointer: None,
+            beside_layer: false,
             consumed: false,
             popups: Vec::new(),
             phys: None,
@@ -695,17 +702,25 @@ impl<'a> Gui<'a> {
         self.st.captures_now.push(r);
     }
 
-    /// The pointer is inside `r` (clipped) and nothing above the widget takes it.
+    /// The pointer is inside `r` (clipped, and cut as the [`layer`](Self::layer) around it is) and nothing above the widget takes it.
     pub fn hit(&self, r: Rect) -> bool {
+        let in_window = self.pointer_in_window();
         !self.blocked
             && self.st.pointer_in
+            && !self.beside_layer
             && r.intersect(&self.clip).contains(self.st.pointer)
-            && !self.st.captures.iter().any(|c| c.contains(self.st.pointer))
+            && !self.st.captures.iter().any(|c| c.contains(in_window))
     }
 
-    /// As [`hit`](Self::hit) for the popup itself.
+    /// As [`hit`](Self::hit) for the popup itself: `r` is where the popup is in the window, inside a layer too (popups are drawn after
+    /// everything else, no layer moves or cuts them).
     pub fn hit_popup(&self, r: Rect) -> bool {
-        !self.blocked && self.st.pointer_in && r.contains(self.st.pointer)
+        !self.blocked && self.st.pointer_in && r.contains(self.pointer_in_window())
+    }
+
+    /// The pointer in window coordinates, inside a [`layer`](Self::layer) too.
+    fn pointer_in_window(&self) -> (f64, f64) {
+        self.window_pointer.unwrap_or(self.st.pointer)
     }
 
     pub fn pressed(&self, id: Id) -> bool {
@@ -1003,7 +1018,8 @@ impl<'a> Gui<'a> {
     /// out of `r` is cut, what it uncovers shows what was drawn under the layer). For a short motion of something costly to draw (a
     /// month sliding in): each frame only moves and fades the picture. `f` is `FnMut`: a changed picture runs it a second time.
     ///
-    /// Every pass runs `f` for its logic, with the pointer moved by `-offset` so that hits match what shows. A painting pass first
+    /// Every pass runs `f` for its logic, with the pointer moved by `-offset` so that hits match what shows; with the pointer beside
+    /// what the layer shows (outside `r`, or cut by what is around the layer) nothing in it is hit. A painting pass first
     /// runs `f` recording only (no pixel, into the layer's own log) and compares the record's hash with the kept picture's: the
     /// same → the picture is reused; otherwise (or another size or scale) `f` runs again, as a plain repaint (no event; what it
     /// adds to the Tab order, the popups and the captures is dropped), into the picture. For partial repaint the layer is one op of
@@ -1019,12 +1035,14 @@ impl<'a> Gui<'a> {
         };
         let off = ((offset.0 * dpr).round() as i32, (offset.1 * dpr).round() as i32);
         let (saved_clip, saved_origin, saved_dev) = (self.clip, self.origin, self.dev);
-        let pointer = self.st.pointer;
+        let (pointer, saved_window_pointer, saved_beside) = (self.st.pointer, self.window_pointer, self.beside_layer);
+        self.window_pointer = Some(self.pointer_in_window());
+        self.beside_layer |= !r.intersect(&saved_clip).contains(pointer);
         self.st.pointer = (pointer.0 - offset.0, pointer.1 - offset.1);
         self.clip = r.intersect(&saved_clip);
         if !self.paint || dr.is_empty() {
             let out = f(self);
-            self.st.pointer = pointer;
+            (self.st.pointer, self.window_pointer, self.beside_layer) = (pointer, saved_window_pointer, saved_beside);
             self.clip = saved_clip;
             return out;
         }
@@ -1104,7 +1122,7 @@ impl<'a> Gui<'a> {
             }
         }
         self.st.layers.insert(id, kept);
-        self.st.pointer = pointer;
+        (self.st.pointer, self.window_pointer, self.beside_layer) = (pointer, saved_window_pointer, saved_beside);
         out
     }
 
@@ -1736,6 +1754,84 @@ mod tests {
         assert_eq!(hits, (true, false));
         assert!(g.hit(Rect::new(50.0, 20.0, 20.0, 20.0)), "outside the layer the pointer is where it is");
         g.finish();
+    }
+
+    #[test]
+    fn beside_what_a_layer_shows_nothing_of_it_is_hit() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut hit_at = |x: f64, widget: Rect| {
+            let mut gst = GuiState { pointer: (x, 30.0), pointer_in: true, ..GuiState::default() };
+            let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: false });
+            let hit = g.layer(1, r, (40.0, 0.0), 1.0, |g| g.hit(widget));
+            assert!(g.hit(Rect::new(x - 5.0, 20.0, 10.0, 20.0)), "after the layer the pointer is where it is, and nothing cuts it");
+            g.finish();
+            hit
+        };
+        // moved 40 px right, the widget would show at 110..130; the layer is cut at x = 100
+        assert!(!hit_at(120.0, Rect::new(70.0, 20.0, 20.0, 20.0)), "a point beside the layer hit a widget that is cut away");
+        // a widget across the cut takes the part that shows and no more
+        assert!(hit_at(95.0, Rect::new(50.0, 20.0, 20.0, 20.0)));
+        assert!(!hit_at(105.0, Rect::new(50.0, 20.0, 20.0, 20.0)));
+        assert!(hit_at(60.0, Rect::new(10.0, 20.0, 20.0, 20.0)), "inside the shown part the moved widget is hit");
+        // what the moved layer uncovers belongs to what is under it
+        assert!(!hit_at(20.0, Rect::new(-30.0, 20.0, 20.0, 20.0)));
+    }
+
+    #[test]
+    fn a_painted_layer_hits_as_an_unpainted_one_and_gives_the_pointer_back() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        for (x, shown) in [(60.0, true), (120.0, false)] {
+            let mut gst = GuiState { pointer: (x, 30.0), pointer_in: true, ..GuiState::default() };
+            let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: true });
+            let widget = Rect::new(x - 50.0, 20.0, 20.0, 20.0);
+            let mut runs = Vec::new();
+            g.layer(1, Rect::new(0.0, 0.0, 100.0, 100.0), (40.0, 0.0), 1.0, |g| {
+                runs.push(g.hit(widget));
+                g.fill(widget, 0.0, [255, 0, 0, 255]);
+            });
+            assert_eq!(runs, [shown, shown], "x = {x}: the record and the drawing see one pointer");
+            assert!(g.hit(Rect::new(x - 5.0, 20.0, 10.0, 20.0)), "x = {x}: after the layer the pointer is where it is");
+            g.finish();
+            assert_eq!(gst.pointer, (x, 30.0));
+        }
+    }
+
+    #[test]
+    fn a_layer_in_a_layer_is_not_hit_where_the_outer_one_is_cut() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut hit_at = |x: f64| {
+            let mut gst = GuiState { pointer: (x, 30.0), pointer_in: true, ..GuiState::default() };
+            let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: false });
+            // 40 px and 30 px right: the widget at 0..20 shows at 70..90, the one at 40..60 would show at 110..130
+            let hits = g.layer(1, r, (40.0, 0.0), 1.0, |g| {
+                g.layer(2, r, (30.0, 0.0), 1.0, |g| (g.hit(Rect::new(0.0, 20.0, 20.0, 20.0)), g.hit(Rect::new(40.0, 20.0, 20.0, 20.0))))
+            });
+            g.finish();
+            hits
+        };
+        assert_eq!(hit_at(80.0), (true, false));
+        assert_eq!(hit_at(120.0), (false, false));
+    }
+
+    #[test]
+    fn inside_a_layer_a_popup_covers_what_is_under_it_in_the_window() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        // the pointer is at x = 60 of the window; the layer, moved 40 px right, shows there what it holds at x = 20
+        let mut hits_under = |popup: Rect| {
+            let mut gst = GuiState { pointer: (60.0, 30.0), pointer_in: true, captures: vec![popup], ..GuiState::default() };
+            let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: false });
+            let hits = g.layer(1, Rect::new(0.0, 0.0, 200.0, 100.0), (40.0, 0.0), 1.0, |g| (g.hit(Rect::new(10.0, 20.0, 20.0, 20.0)), g.hit_popup(popup)));
+            g.finish();
+            hits
+        };
+        assert_eq!(hits_under(Rect::new(50.0, 20.0, 20.0, 20.0)), (false, true), "the popup is over the point: it takes it, the widget does not");
+        assert_eq!(hits_under(Rect::new(10.0, 20.0, 20.0, 20.0)), (true, false), "the popup is elsewhere in the window");
     }
 
     #[test]
