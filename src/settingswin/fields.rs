@@ -235,8 +235,8 @@ impl Gui<'_> {
         self.edit_core(id, r, text, "", enabled, false, &look)
     }
 
-    /// A spin box (`QQC2.SpinBox`): `[-] value [+]`. The text is `fmt(value)` until the field gets the focus; typed text is read with
-    /// `parseInt` and clamped when editing finishes. Returns the new value when the user changed it (`onValueModified`).
+    /// A spin box (`QQC2.SpinBox`): `[-] value [+]`. The text is `fmt(value)` until something is typed; typed text is read with
+    /// `parseInt` and clamped when editing finishes, and a text nobody typed is never read. Returns the new value when the user changed it (`onValueModified`).
     #[allow(clippy::too_many_arguments)]
     pub fn spin(&mut self, id: &str, r: Rect, value: i32, from: i32, to: i32, step: i32, fmt: &dyn Fn(i32) -> String, enabled: bool) -> Option<i32> {
         let sid = self.id(id);
@@ -255,11 +255,8 @@ impl Gui<'_> {
         let mut shown = es_buf.clone().unwrap_or_else(|| fmt(value));
         let look = FieldLook::kit(self.pal);
         let out = self.edit_core(sid, field_r, &mut shown, "", enabled, true, &look);
-        if out.gained {
-            es_buf = Some(shown.clone());
-            if let Some(e) = self.st.edits.get_mut(&sid) {
-                e.te.select_all(&shown);
-            }
+        if out.gained && let Some(e) = self.st.edits.get_mut(&sid) {
+            e.te.select_all(&shown);
         }
         if out.changed {
             es_buf = Some(shown.clone());
@@ -642,5 +639,43 @@ mod tests {
         let (_, clicked) = pass_under_a_question(&mut st, &mut text, Some(Ev::Up(30.0, 60.0)));
         assert!(clicked, "the button under the place of the list does not answer");
         assert_eq!(text, "", "no row was chosen");
+    }
+
+    /// What a spin box of `value` reports after the focus came and went, with `typed` in between; `left_with` is the value it is drawn
+    /// with when the focus leaves.
+    fn spin_visit(value: i32, typed: Option<&str>, left_with: i32, fmt: fn(i32) -> String) -> Option<i32> {
+        const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, THEME, &session).expect("ui");
+        let pal = Pal::from_theme(THEME);
+        let mut st = GuiState::default();
+        let mut pass = |st: &mut GuiState, value: i32, ev: Option<Ev>| {
+            let mut pm = Pixmap::new(240, 60).expect("pixmap");
+            let mut g = Gui::new(&mut ui, &mut pm, st, &pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: true });
+            let new = g.spin("n", Rect::new(10.0, 10.0, 200.0, 34.0), value, 0, 40, 1, &fmt, true);
+            g.finish();
+            new
+        };
+        st.focus = Some(crate::settingswin::kit::id_of("n"));
+        assert_eq!(pass(&mut st, value, None), None);
+        if let Some(t) = typed {
+            assert_eq!(pass(&mut st, value, Some(Ev::Text(t.to_string()))), None, "a number is reported when its editing ends");
+        }
+        st.focus = None;
+        pass(&mut st, left_with, None)
+    }
+
+    #[test]
+    fn a_spin_box_that_only_had_the_focus_reports_nothing() {
+        // a text that begins with another number than the value
+        let fmt = |v: i32| format!("{} of 41: {v}", v + 1);
+        assert_eq!(spin_visit(7, None, 7, fmt), None, "the box read its own text as if it had been typed");
+        assert_eq!(spin_visit(7, Some("12"), 7, fmt), Some(12), "a typed number is reported when the focus leaves");
+    }
+
+    #[test]
+    fn a_spin_box_that_only_had_the_focus_does_not_undo_a_change_from_elsewhere() {
+        assert_eq!(spin_visit(7, None, 9, |v| format!("{v} px")), None, "the box wrote back the value it had when the focus came");
     }
 }
