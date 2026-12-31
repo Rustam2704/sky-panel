@@ -11,10 +11,10 @@
 //! lock are kept as the original had them.
 //!
 //! Here one worker thread does all of it with no 60 s poll: it sleeps in `poll(2)` on an inotify descriptor (the cache directory:
-//! `panel-weather.json`, `.retry`, `.lock`, i.e. what the menu's Python fetch writes) and an eventfd (`Handle::nudge`: after a
-//! screen wake), with the deadline of the next due event as timeout: the moment `age > 900` and `now >= retry.next`, and the moment
-//! `age > 10800` (the dim). Every change is delivered as a [`Snapshot`]; the fetch itself runs on that same thread (the render loop
-//! never waits for the network, like the detached child).
+//! `panel-weather.json` and `.retry`, i.e. what the menu's Python fetch writes) and an eventfd (`Handle::nudge`: after a screen wake;
+//! [`LockWait`]: another fetcher let go of `.lock`), with the deadline of the next due event as timeout: the moment `age > 900` and
+//! `now >= retry.next`, and the moment `age > 10800` (the dim). Every change is delivered as a [`Snapshot`]; the fetch itself runs on
+//! that same thread (the render loop never waits for the network, like the detached child).
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -738,6 +738,55 @@ fn timespec(secs: f64) -> rustix::time::Timespec {
     rustix::time::Timespec { tv_sec: total / 1_000_000_000, tv_nsec: total % 1_000_000_000 }
 }
 
+/// «Another fetcher let go of the lock» as an event of the worker: a thread that waits for the lock itself (a blocking `flock`) and then
+/// writes the worker's eventfd. The file's own events do not tell it: the kernel sends the notice of a close BEFORE it removes the lock
+/// of the closed file, so a worker woken by it may find the lock still held and hear nothing more, and a lock let go without a close
+/// sends no notice at all.
+struct LockWait<'a> {
+    paths: &'a Paths,
+    wake: &'a Arc<OwnedFd>,
+    /// a waiter is out: the lock was found held, and the wake that ends this is still to come
+    out: Arc<AtomicBool>,
+}
+
+impl<'a> LockWait<'a> {
+    fn new(paths: &'a Paths, wake: &'a Arc<OwnedFd>) -> LockWait<'a> {
+        LockWait { paths, wake, out: Arc::default() }
+    }
+
+    /// Is another fetch under way? When it is, its end wakes the worker. A waiter that is out answers for the lock: it holds the lock
+    /// itself for a moment, and a request of ours begun in that moment would take it for another fetcher.
+    fn held(&self) -> bool {
+        let held = self.out.load(Ordering::SeqCst) || fetching(self.paths);
+        if held {
+            self.arm();
+        }
+        held
+    }
+
+    /// Send the waiter out, unless one is. It may outlive the worker (behind a fetcher that hangs), so it holds nothing of it but the
+    /// eventfd, and nobody joins it.
+    fn arm(&self) {
+        if self.out.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (lock, wake, out) = (self.paths.lock.clone(), Arc::clone(self.wake), Arc::clone(&self.out));
+        let waiter = std::thread::Builder::new().name("weather-lock".into()).spawn(move || {
+            // a lock file that is gone is held by nobody the worker could find: it looks again as after a lock let go
+            if let Ok(file) = std::fs::File::open(&lock) {
+                let _ = flock(&file, FlockOperation::LockShared);
+            }
+            // in this order: the look made after the wake finds neither the waiter's own lock (closed above) nor the mark
+            out.store(false, Ordering::SeqCst);
+            let _ = rustix::io::write(&*wake, &1u64.to_ne_bytes());
+        });
+        if let Err(e) = waiter {
+            self.out.store(false, Ordering::SeqCst);
+            crate::log::warn("weather-lock-wait-failed", &[("error", &e.to_string())]);
+        }
+    }
+}
+
 /// What the worker needs from the process.
 pub struct Source {
     pub paths: Paths,
@@ -814,8 +863,10 @@ fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &Ow
 
 fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door: &Door, stop: &AtomicBool, online: &Mutex<Option<f64>>) {
     let Source { paths, http, now, placed } = source;
-    let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
+    // (not the lock: when it is let go is `LockWait`'s to tell)
+    let names_owned = [file_name(&paths.cache), file_name(&paths.retry)];
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+    let other = LockWait::new(&paths, &door.wake);
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
     // the forecast `placed` was last told of: its place, its `fetched` stamp and whether following it is settled (not after a zone
@@ -831,7 +882,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
         // taken before the files are read: what the asker wrote before asking is seen
         let asked = std::mem::take(&mut *locked(&door.asked));
         // asked before the files are read: a request that is over has left its record
-        let under_way = gap.is_some() && fetching(&paths);
+        let under_way = gap.is_some() && other.held();
         let state = State::load(&paths);
         let snap = state.snapshot(t);
         if last.as_ref() != Some(&snap) {
@@ -860,7 +911,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
         let mut due: Option<f64> = None;
         if let Some(since) = gap {
             let failed = state.failed_since(since);
-            // the menu's request may be one that began in the gap and is yet to fail: its lock closing is an event
+            // the menu's request may be one that began in the gap and is yet to fail: its end is an event
             if failed || !under_way {
                 gap = None;
             }
@@ -872,8 +923,8 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
             }
         }
         if state.wants_fetch(t) {
-            if fetching(&paths) {
-                // another fetch (the menu's Python run): its lock closing is an event
+            if other.held() {
+                // another fetch (the menu's Python run): its end is an event
             // (a last request later than now: the clock was set back, and the gap would last as long as it was moved)
             } else if (0.0..ATTEMPT_GAP_SECS).contains(&(t - last_attempt)) {
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
@@ -885,6 +936,8 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
                 if !matches!(result, Ok(Fetched::Busy)) {
                     continue;
                 }
+                // another fetch began between the look and the request
+                other.arm();
             }
         } else {
             due = Some(state.fetch_due(t));

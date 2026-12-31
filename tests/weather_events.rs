@@ -17,6 +17,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::inotify;
+use rustix::time::Timespec;
 use sky_panel::data::weather::{self, Http, Paths, Snapshot, Source, UreqHttp};
 use sky_panel::data::zone_auto::Followed;
 
@@ -81,6 +84,10 @@ fn start_placed(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sy
 fn real_now() -> Arc<dyn Fn() -> f64 + Send + Sync> {
     Arc::new(weather::wall_now)
 }
+
+/// Seconds after which an event that has to come is called lost. Only a guard against a test that hangs: it says nothing about how soon
+/// the event comes, and a loaded machine may use any part of it.
+const HANG_GUARD: f64 = 10.0;
 
 /// Snapshots until one satisfies `pred` (or the time is up).
 fn wait_for(rx: &Receiver<Snapshot>, secs: f64, pred: impl Fn(&Snapshot) -> bool) -> Option<Snapshot> {
@@ -451,11 +458,11 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "a fetch is running elsewhere: no request"); // parity: D2-154
     put(&paths.cache, &cache_text(21.0, weather::wall_now()));
     drop(holder);
-    assert!(wait_for(&rx, 2.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 21)).is_some());
+    assert!(wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 21)).is_some());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     h.stop();
 
-    // it dies without a result: its lock closing wakes us and we fetch
+    // it dies without a result: the lock let go wakes us and we fetch
     let (_dir, paths) = sandbox("lock-dies");
     let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
@@ -464,9 +471,34 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
     assert!(quiet(&rx, 300));
     drop(holder);
-    assert!(wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8)).is_some());
+    let got = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8));
+    // 0 requests: the wake was lost; 1: it came, only late
+    assert!(got.is_some(), "no reading after the holder ended, requests: {}", fake.calls.load(Ordering::SeqCst));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     h.stop();
+}
+
+/// The lock is let go and its file stays open: no event of the file tells of it, only the lock itself does. It is let go after the worker
+/// looked at it (the first snapshot comes before that look): the look opens the file for reading and closes it, and the test waits for
+/// that close.
+#[test]
+fn a_lock_let_go_without_a_close_is_noticed() {
+    let (_dir, paths) = sandbox("lock-unlocked");
+    let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    let looks = inotify::init(inotify::CreateFlags::CLOEXEC).expect("inotify");
+    inotify::add_watch(&looks, &paths.lock, inotify::WatchFlags::CLOSE_NOWRITE).expect("watch");
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    let guard = Timespec { tv_sec: HANG_GUARD as i64, tv_nsec: 0 };
+    assert_eq!(poll(&mut [PollFd::new(&looks, PollFlags::IN)], Some(&guard)), Ok(1), "the worker looked at the lock");
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::Unlock).expect("unlock");
+    let got = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8));
+    assert!(got.is_some(), "no reading after the lock was let go, requests: {}", fake.calls.load(Ordering::SeqCst));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+    drop(holder);
 }
 
 #[test]
