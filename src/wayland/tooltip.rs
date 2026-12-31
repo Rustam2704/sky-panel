@@ -446,6 +446,28 @@ struct Content {
     size: (i32, i32),
 }
 
+/// Why a tooltip did not get on the screen: a show that failed ([`TipModel::show_failed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// the compositor has no `xdg_wm_base`
+    NoWindow,
+    /// the shared memory gave no buffer for the picture
+    NoBuffer,
+    /// the buffer could not be attached to the surface
+    NotAttached,
+}
+
+impl Unsent {
+    /// The word of the journal line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Unsent::NoWindow => "no-window",
+            Unsent::NoBuffer => "no-buffer",
+            Unsent::NotAttached => "not-attached",
+        }
+    }
+}
+
 pub struct TipWindow {
     base: Option<Base>,
     mapped: Option<Mapped>,
@@ -509,7 +531,8 @@ impl TipWindow {
     }
 
     /// Show (or move and redraw) the tooltip: map the role on first use of this show, else update in place. The picture is attached when
-    /// the compositor's first `configure` is acknowledged (`configured`).
+    /// the compositor's first `configure` is acknowledged (`configured`). An error is a failed show: nothing new is on the screen, and the
+    /// caller hides the window.
     pub fn show(
         &mut self,
         env: &mut surfaces::Env<'_>,
@@ -517,15 +540,15 @@ impl TipWindow {
         text: &str,
         content: (Pixmap, (i32, i32)),
         position: (i32, i32),
-    ) {
+    ) -> Result<(), Unsent> {
         let (pixmap, size) = content;
-        let Some(base) = self.ensure_base(env.globals, env.compositor, env.tip_shadow, env.qh) else { return };
+        let wm = env.globals.wm_base.as_ref().ok_or(Unsent::NoWindow)?;
+        let base = self.ensure_base(env.globals, env.compositor, env.tip_shadow, env.qh).ok_or(Unsent::NoWindow)?;
         let (surface, plasma) = (base.surface.clone(), base.plasma.clone());
         if let Some(p) = &plasma {
             p.set_position(position.0, position.1);
         }
         self.shown = Some((owner, text.to_string()));
-        let Some(wm) = env.globals.wm_base.as_ref() else { return };
         if self.mapped.is_none() {
             let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { kind: Kind::Tooltip });
             let toplevel = xdg.get_toplevel(env.qh, Plain);
@@ -536,39 +559,58 @@ impl TipWindow {
             self.pending = Some(Content { pixmap, size });
             self.mapped = Some(Mapped { xdg, toplevel, configured: false });
             surface.commit();
-            return;
+            return Ok(());
         }
         let configured = self.mapped.as_ref().is_some_and(|m| m.configured);
         self.pending = Some(Content { pixmap, size });
-        if configured {
-            self.attach_pending(env);
-        }
+        if configured { self.attach_pending(env) } else { Ok(()) }
     }
 
-    /// `xdg_surface.configure` of the tooltip (already acknowledged by the dispatcher): the pending picture goes out.
-    pub fn configured(&mut self, env: &mut surfaces::Env<'_>) {
+    /// `xdg_surface.configure` of the tooltip (already acknowledged by the dispatcher): the pending picture goes out. An error is a failed
+    /// show, as that of [`TipWindow::show`].
+    pub fn configured(&mut self, env: &mut surfaces::Env<'_>) -> Result<(), Unsent> {
         if let Some(m) = self.mapped.as_mut() {
             m.configured = true;
         }
-        self.attach_pending(env);
+        self.attach_pending(env)
     }
 
-    fn attach_pending(&mut self, env: &mut surfaces::Env<'_>) {
-        let (Some(content), Some(base), Some(mapped)) = (self.pending.take(), self.base.as_ref(), self.mapped.as_ref()) else { return };
+    /// The pending picture goes out; without one there is nothing to send (a second configure of the same show).
+    fn attach_pending(&mut self, env: &mut surfaces::Env<'_>) -> Result<(), Unsent> {
+        let Some(content) = self.pending.take() else { return Ok(()) };
+        let sent = self.send(env, &content);
+        self.sent(sent)
+    }
+
+    /// What became of the picture: its buffer is kept while the compositor reads it; a picture that was not sent leaves nothing on the
+    /// screen to speak of, so the window names no owner and no text any more.
+    fn sent(&mut self, sent: Result<Buffer, Unsent>) -> Result<(), Unsent> {
+        match sent {
+            Ok(buffer) => {
+                self.buffer = Some(buffer);
+                Ok(())
+            }
+            Err(why) => {
+                self.shown = None;
+                Err(why)
+            }
+        }
+    }
+
+    fn send(&self, env: &mut surfaces::Env<'_>, content: &Content) -> Result<Buffer, Unsent> {
+        let (Some(base), Some(mapped)) = (self.base.as_ref(), self.mapped.as_ref()) else { return Err(Unsent::NoWindow) };
         let (w, h) = content.size;
-        let Some(buffer) = surfaces::buffer_of(env.pool, &content.pixmap) else { return };
+        let buffer = surfaces::buffer_of(env.pool, &content.pixmap).ok_or(Unsent::NoBuffer)?;
         mapped.xdg.set_window_geometry(0, 0, w, h);
         base.viewport.set_destination(w, h);
-        if buffer.attach_to(&base.surface).is_err() {
-            return;
-        }
+        buffer.attach_to(&base.surface).map_err(|_| Unsent::NotAttached)?;
         base.surface.damage_buffer(0, 0, content.pixmap.width() as i32, content.pixmap.height() as i32);
         if let (Some(blur), Ok(region)) = (&base.blur, Region::new(env.compositor)) {
             region.add(0, 0, w, h);
             blur.set_blur_region(Some(region.wl_region()));
         }
         base.surface.commit();
-        self.buffer = Some(buffer);
+        Ok(buffer)
     }
 
     /// Hide: the role objects go, the surface loses its buffer, the `wl_surface` stays for the next show (probe 0.9 (b)).
@@ -655,6 +697,20 @@ mod tests {
         assert_eq!(m.show_failed(), vec![Act::CancelHide, Act::Hide]);
         assert!(!m.visible() && m.owner().is_none());
         assert_eq!(m.enter(who("cpu"), true), vec![Act::ArmShow(700)]);
+    }
+
+    /// Without a compositor there is no buffer to fail: the test starts at the answer of the send.
+    #[test]
+    fn a_picture_that_was_not_sent_is_a_failed_show_and_the_window_names_no_text() {
+        let mut m = TipModel::new(DELAY_MS);
+        let mut w = TipWindow::new();
+        m.show_fired(who("gpu"));
+        w.shown = Some((who("gpu"), "GPU: 41%".to_string()));
+        m.shown();
+        assert_eq!(w.sent(Err(Unsent::NoBuffer)), Err(Unsent::NoBuffer), "the owner of the window is told");
+        assert_eq!(w.shown(), None, "nothing of this text is on the screen");
+        assert_eq!(m.show_failed(), vec![Act::CancelHide, Act::Hide]);
+        assert_eq!(m.enter(who("gpu"), true), vec![Act::ArmShow(700)], "the next hover starts anew");
     }
 
     // parity: TIP-001

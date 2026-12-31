@@ -744,21 +744,22 @@ impl Surfaces {
     /// `Act::Show`: make (or move) the window; when no window can be made the model is told so (review R-25: `visible` is only
     /// set by `shown()` after the window exists; a failed show leaves no owner and no armed state behind).
     fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
-        if !self.try_show(owner, cx, false) {
-            log::warn("tooltip", &[("state", "show-failed"), ("item", &owner.key)]);
+        if let Err(why) = self.try_show(owner, cx, false) {
+            log::warn("tooltip", &[("state", "show-failed"), ("item", &owner.key), ("why", why)]);
             let acts = self.model.show_failed();
             self.run(acts, cx);
         }
     }
 
-    /// `false` = no window could be made (the caller resets the model); the empty-text case is handled by the model inside and is `true`.
+    /// An error = nothing could be shown, and why (the caller resets the model); the empty-text case is handled by the model inside and is
+    /// `Ok`. A first show is `Ok` before its picture is out: that goes with the configure (`tooltip_configured`).
     /// `refresh` = a tick of the live tooltip redraws its new numbers (not logged: it is not a show).
-    fn try_show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>, refresh: bool) -> bool {
+    fn try_show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>, refresh: bool) -> Result<(), &'static str> {
         // a tray cell's text and anchor came with its `TipChange`; a panel item's are asked from the panel's hit table
         let (text, cell, live) = match self.tray_tips.get(owner) {
             Some(tip) => (tip.text.clone(), Some(tip.anchor), None),
             None => {
-                let Some(info) = cx.area_info(owner) else { return false };
+                let info = cx.area_info(owner).ok_or("no-item")?;
                 (info.tooltip.clone().unwrap_or_default(), None, LiveKind::of(&info.kind))
             }
         };
@@ -767,18 +768,18 @@ impl Surfaces {
             // the text went away: `setMainText("")` of the owner hides at once
             let acts = self.model.text_emptied(owner);
             self.run(acts, cx);
-            return true;
+            return Ok(());
         }
-        let Some(geom) = cx.geom(owner.panel) else { return false };
+        let geom = cx.geom(owner.panel).ok_or("no-panel")?;
         let reserve = live.and_then(|k| self.live_reserve(owner, k));
-        let Some(ui) = self.ui.as_mut() else { return false };
+        let ui = self.ui.as_mut().ok_or("no-font")?;
         let dpr = geom.dpr();
         let lay = tooltip::layout_reserving(ui, &text, reserve.as_deref(), dpr);
-        let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return false };
+        let pm = tooltip::paint(ui, &lay, dpr).ok_or("no-picture")?;
         let (x, y) = match (cell, slot) {
             (Some(c), _) => tooltip::place_under(IRectQ { x: geom.window.x + c.0, y: geom.window.y + c.1, w: c.2, h: c.3 }, geom.window, geom.screen, lay.size),
             (None, Some(slot)) => tooltip::place(slot, geom.window, geom.screen, lay.size),
-            (None, None) => return false,
+            (None, None) => return Err("no-place"),
         };
         self.build_shadows(cx.env.pool);
         let mut env = Env {
@@ -792,14 +793,11 @@ impl Surfaces {
         if !refresh {
             log::info("tooltip", &[("state", "show"), ("item", &owner.key), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{}x{}", lay.size.0, lay.size.1))]);
         }
-        self.tip.show(&mut env, owner.clone(), &text, (pm, lay.size), (x, y));
-        if !self.tip.is_mapped() {
-            return false;
-        }
+        self.tip.show(&mut env, owner.clone(), &text, (pm, lay.size), (x, y)).map_err(tooltip::Unsent::word)?;
         self.model.shown();
         let act = self.live.shown(owner, live);
         self.live_act(act);
-        true
+        Ok(())
     }
 
     /// The reserved width's text of a live tooltip: kept while the same item's tooltip stays up; a new one reads its counters anew.
@@ -861,8 +859,8 @@ impl Surfaces {
                 self.run(acts, cx);
             }
             Follow::Redraw(owner) => {
-                if !self.try_show(&owner, cx, true) {
-                    log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key)]);
+                if let Err(why) = self.try_show(&owner, cx, true) {
+                    log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key), ("why", why)]);
                     let acts = self.model.show_failed();
                     self.run(acts, cx);
                 }
@@ -979,9 +977,17 @@ impl Surfaces {
         }
     }
 
-    /// `xdg_surface.configure` of the tooltip: the picture goes out.
+    /// `xdg_surface.configure` of the tooltip: the picture goes out. One that cannot is a failed show, as in `show`: the window goes.
     pub fn tooltip_configured(&mut self, env: &mut Env<'_>) {
-        self.tip.configured(env);
+        let item = self.tip.shown().map(|(o, _)| o.key.clone()).unwrap_or_default();
+        if let Err(why) = self.tip.configured(env) {
+            log::warn("tooltip", &[("state", "show-failed"), ("item", &item), ("why", why.word())]);
+            let acts = self.model.show_failed();
+            // the acts of a failure stop a timer and hide: they ask nothing of an item or a panel
+            let areas = |_: u32, _: AreaRef<'_>| -> Option<AreaInfo> { None };
+            let geoms = |_: u32| -> Option<PanelGeom> { None };
+            self.run(acts, &mut Cx { env, areas: &areas, geoms: &geoms, open_menu: false });
+        }
     }
 
     /// Open the menu of an item (right click).
