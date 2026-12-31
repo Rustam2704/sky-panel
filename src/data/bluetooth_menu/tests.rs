@@ -70,13 +70,20 @@ impl Fake {
     fn wait_reads_above(&self, count: usize) {
         drop(self.wait_asked("further read", |asked| asked.reads > count));
     }
+    /// Take the worker's subscription, the one it has or is about to make: the test ends it, and may signal through it after its end.
+    fn take_subscription(&self) -> Live {
+        self.wait_asked("subscription to end", |asked| asked.live.is_some()).live.take().unwrap()
+    }
     /// End the worker's subscription, the one it has or is about to make.
     fn end_subscription(&self) {
-        let live = self.wait_asked("subscription to end", |asked| asked.live.is_some()).live.take().unwrap();
-        live.end.send(()).unwrap();
+        self.take_subscription().end.send(()).unwrap();
+    }
+    /// The sender of the worker's subscription, the one it has or is about to make.
+    fn events(&self) -> mpsc::Sender<BtEvent> {
+        self.wait_asked("subscription to signal", |asked| asked.live.is_some()).live.as_ref().unwrap().events.clone()
     }
     fn send(&self, event: BtEvent) {
-        self.wait_asked("subscription to signal", |asked| asked.live.is_some()).live.as_ref().unwrap().events.send(event).unwrap();
+        self.events().send(event).unwrap();
     }
     fn change(&self, data: BtData) {
         *self.data.lock().unwrap() = data;
@@ -166,6 +173,50 @@ fn ended_bluetooth_subscriber_restarts_then_retries_after_reopen() {
     assert_eq!(fake.subscriptions(), 4);
     fake.change(fixture());
     wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+}
+
+/// A subscription's signals come to the worker through a forwarding thread and its end comes straight, so its last signal may be handled
+/// after its end. The outcome is that of the other order: it delivered, so the next subscription follows. The devices stood in the
+/// menu with no subscription alive, and no change of BlueZ reached it until the next opening.
+#[test]
+fn a_signal_overtaken_by_the_end_of_its_subscription_still_brings_the_next_one() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    fake.end_subscription();
+    fake.wait_subscriptions(2);
+    let second = fake.take_subscription();
+    second.end.send(()).unwrap();
+    // the restart's own end, with nothing delivered so far, is handled: no further restart
+    wait_for(&handle, |snapshot| !snapshot.available);
+    assert_eq!(fake.subscriptions(), 2);
+    second.events.send(BtEvent::Changed).unwrap();
+    fake.wait_subscriptions(3);
+    wait_for(&handle, |snapshot| snapshot.available && !snapshot.devices.is_empty());
+}
+
+/// A signal that comes when the next subscription is already there tells of BlueZ, which is read, and nothing of that subscription:
+/// one that ends with nothing delivered waits for the next opening, and the menu does not show devices nobody listens to.
+#[test]
+fn a_late_signal_of_an_older_subscription_proves_nothing_about_the_newest() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    // the restart reads by itself: its own device first, so that only the signal brings the next one
+    let mut restarted = fixture();
+    restarted.devices.push(device("Restarted", true, false));
+    *fake.data.lock().unwrap() = restarted;
+    let first = fake.take_subscription();
+    first.end.send(()).unwrap();
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Restarted"));
+    let mut late = fixture();
+    late.devices.push(device("Late", true, false));
+    *fake.data.lock().unwrap() = late;
+    first.events.send(BtEvent::Changed).unwrap();
+    wait_for(&handle, |snapshot| snapshot.devices.iter().any(|d| d.name == "Late"));
+    fake.end_subscription();
+    wait_for(&handle, |snapshot| !snapshot.available);
+    first.events.send(BtEvent::Changed).unwrap();
+    assert!(!wait_events_handled(&first.events, &handle).available, "devices are shown and no subscription is alive");
+    assert_eq!(fake.subscriptions(), 2);
 }
 
 #[test]
@@ -268,16 +319,16 @@ fn wait_for(menu: &Menu, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot 
     }
 }
 
-/// Wait until the worker has handled every event sent before this call, with the menu open or closed. The events of a subscription
-/// reach the worker in the order they were sent (one channel, one forwarding thread), and the worker publishes after what it has
+/// Wait until the worker has handled every event sent before this call through the same subscription (the sender may outlive its
+/// end), with the menu open or closed; the snapshot of that moment. The events of a subscription reach the worker in the order they were sent (one channel, one forwarding thread), and the worker publishes after what it has
 /// handled: with this last one, a code to be shown, in a snapshot, the earlier ones are behind. The code is gone again on return; a
 /// question that was open before is replaced by it.
-fn wait_events_handled(fake: &Fake, menu: &Menu) {
+fn wait_events_handled(events: &mpsc::Sender<BtEvent>, menu: &Menu) -> BtSnapshot {
     const MARKER: BtPrompt = BtPrompt::Passkey(999_999);
-    fake.send(BtEvent::Prompt(MARKER, None));
+    events.send(BtEvent::Prompt(MARKER, None)).unwrap();
     wait_for(menu, |s| s.prompt == Some(MARKER));
-    fake.send(BtEvent::PromptGone);
-    wait_for(menu, |s| s.prompt.is_none());
+    events.send(BtEvent::PromptGone).unwrap();
+    wait_for(menu, |s| s.prompt.is_none())
 }
 
 fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
@@ -489,7 +540,7 @@ fn no_service_offers_to_start_it_and_a_closed_menu_does_not_read() {
     for _ in 0..10 {
         fake.send(BtEvent::Changed);
     }
-    wait_events_handled(&fake, &handle);
+    wait_events_handled(&fake.events(), &handle);
     assert_eq!(fake.reads(), 0, "closed: BlueZ's signals are only remembered");
     handle.set_visible(true);
     fake.wait_reads_above(0);
@@ -561,6 +612,7 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
         power_asked: None,
         power_done: false,
         busy: Vec::new(),
+        subscription: 0,
         subscriber_active: false,
         subscriber_retrying: false,
         subscriber_failed: false,

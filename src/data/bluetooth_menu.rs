@@ -201,8 +201,11 @@ pub struct BtHandle {
 enum Message {
     Command(BtCommand),
     Visible(bool),
-    Event(BtEvent),
-    SubscriberEnded(String),
+    /// An event of the subscription with this number.
+    Event(u64, BtEvent),
+    /// The subscription with this number ended, and why. Its last events may still be on their way: they come through a thread of
+    /// their own.
+    SubscriberEnded(u64, String),
     Done { what: Did, result: Result<(), String> },
 }
 
@@ -232,7 +235,7 @@ impl BtHandle {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
+            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscription: 0, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
             Err(error) => {
                 crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
                 worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -279,7 +282,11 @@ struct Worker {
     /// The devices a click is working on: their rows say so, and a second click on one of them asks for nothing (BlueZ would refuse a
     /// second pairing, and the refusal would take away the code that is shown for the first).
     busy: Vec<(String, DeviceMethod)>,
+    /// The number of the newest subscription; the next one is made only after its end.
+    subscription: u64,
+    /// The newest subscription has not ended.
     subscriber_active: bool,
+    /// The newest subscription is a restart that has delivered no signal so far: its end is not followed by another restart.
     subscriber_retrying: bool,
     subscriber_failed: bool,
     prompt: Option<(BtPrompt, Option<ReplyFn>)>,
@@ -308,22 +315,34 @@ impl Worker {
     }
 
     fn start_subscriber(&mut self) {
+        self.subscription += 1;
         self.subscriber_active = true;
+        let number = self.subscription;
         let (events, event_rx) = mpsc::channel();
         let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
         thread::spawn(move || {
             let forward_tx = event_tx.clone();
             thread::spawn(move || {
                 while let Ok(event) = event_rx.recv() {
-                    if forward_tx.send(Message::Event(event)).is_err() {
+                    if forward_tx.send(Message::Event(number, event)).is_err() {
                         break;
                     }
                 }
             });
             let result = event_bus.subscribe(events);
             let error = result.err().unwrap_or_else(|| "Signal subscription ended".into());
-            let _ = event_tx.send(Message::SubscriberEnded(error));
+            let _ = event_tx.send(Message::SubscriberEnded(number, error));
         });
+    }
+
+    /// The next subscription after one that ended while the menu is open. One that delivered a signal is followed at once; a restart
+    /// that delivered nothing waits for the next opening. Asked at the end of a subscription and at a signal of it, whichever is
+    /// handled last.
+    fn restart_subscriber(&mut self) {
+        if self.subscriber_active || self.subscriber_retrying || !self.visible { return; }
+        self.subscriber_retrying = true;
+        self.start_subscriber();
+        self.changed = true;
     }
 
     fn read(&mut self) {
@@ -401,11 +420,19 @@ impl Worker {
                     self.status = BtStatus::None;
                 }
             }
-            Message::Event(BtEvent::Changed) => {
-                self.subscriber_retrying = false;
-                self.changed = true;
+            Message::Event(number, BtEvent::Changed) => {
+                if number == self.subscription {
+                    self.changed = true;
+                    self.subscriber_retrying = false;
+                    self.restart_subscriber();
+                } else if self.subscriber_active {
+                    // BlueZ may have changed; of the newest subscription this says nothing. With none alive the next opening reads: a
+                    // read now would show devices whose changes nobody hears
+                    self.changed = true;
+                }
             }
-            Message::SubscriberEnded(error) => {
+            Message::SubscriberEnded(number, error) => {
+                debug_assert_eq!(number, self.subscription, "a subscription is made only after the end of the one before");
                 self.subscriber_active = false;
                 self.changed = false;
                 self.data = BtData::default();
@@ -413,19 +440,15 @@ impl Worker {
                 self.status = BtStatus::None;
                 self.subscriber_failed = true;
                 self.agent = false;
-                if self.visible && !self.subscriber_retrying {
-                    self.subscriber_retrying = true;
-                    self.start_subscriber();
-                    self.changed = true;
-                }
+                self.restart_subscriber();
             }
-            Message::Event(BtEvent::Agent(registered)) => self.agent = registered,
-            Message::Event(BtEvent::Prompt(prompt, reply)) => {
+            Message::Event(_, BtEvent::Agent(registered)) => self.agent = registered,
+            Message::Event(_, BtEvent::Prompt(prompt, reply)) => {
                 // `show_prompt`: a question still open is told it was replaced
                 self.answer(Answer::Replaced);
                 self.prompt = Some((prompt, reply));
             }
-            Message::Event(BtEvent::PromptGone) => {
+            Message::Event(_, BtEvent::PromptGone) => {
                 self.answer(Answer::Replaced);
                 self.prompt = None;
             }
