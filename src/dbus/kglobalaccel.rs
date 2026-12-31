@@ -635,12 +635,19 @@ fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding), mu
                         Does::Mute { device, .. } => {
                             // one line per press with what it did: a press the sound server did not take (no connection yet, no
                             // default device in the table) says so instead of passing silently
-                            match mute.and_then(|control| control.press(device)) {
-                                Some(after) => {
-                                    log::info("mute-key", &[("kind", device.name()), ("muted", if after.muted { "yes" } else { "no" })]);
-                                    crate::data::mute::show_press(&conn, device, after);
+                            let unanswered = move |control| log::warn("mute-key-unanswered", &[("kind", device.name()), ("control", control)]);
+                            match mute {
+                                Some(control) => {
+                                    let conn = conn.clone();
+                                    control.press(device, Box::new(move |after| match after {
+                                        Some(after) => {
+                                            log::info("mute-key", &[("kind", device.name()), ("muted", if after.muted { "yes" } else { "no" })]);
+                                            crate::data::mute::show_press(&conn, device, after);
+                                        }
+                                        None => unanswered("yes"),
+                                    }));
                                 }
-                                None => log::warn("mute-key-unanswered", &[("kind", device.name()), ("control", if mute.is_some() { "yes" } else { "no" })]),
+                                None => unanswered("no"),
                             }
                         },
                     }

@@ -15,11 +15,14 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use sky_panel::data::mute::Kind;
-use sky_panel::data::pulse::{self, AudioState, Config, Handle, Recording};
+use sky_panel::data::pulse::{self, AudioState, Config, Handle, MuteControl, Recording};
+
+/// A guard against a hang, never the thing waited for.
+const HANG_GUARD: Duration = Duration::from_secs(5);
 
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -90,6 +93,17 @@ impl Stack {
         }
     }
 
+    /// The panel answers for mute: its state file is there (nothing of the session is read or written for it).
+    fn owned_config(&self) -> Config {
+        let state = self.dir.join("panel-state");
+        std::fs::create_dir_all(state.join("sky-panel")).expect("state");
+        std::fs::write(state.join("sky-panel/mute"), r#"{"output":{"on":false,"muted":[]},"microphone":{"on":false,"muted":[]}}"#).expect("state");
+        let mut cfg = self.config();
+        cfg.env.push(("HOME".into(), self.dir.display().to_string()));
+        cfg.env.push(("XDG_STATE_HOME".into(), state.display().to_string()));
+        cfg
+    }
+
     fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         let t = Instant::now();
         while !ok() {
@@ -141,6 +155,12 @@ impl Stack {
         }
     }
 
+    /// The server hangs: its connections stay, nothing is answered any more.
+    fn freeze_pulse(&self) {
+        let pid = self.pulse.as_ref().expect("running").id().to_string();
+        assert!(Command::new("kill").args(["-STOP", &pid]).status().expect("kill").success());
+    }
+
     fn stop_pipewire(&mut self) {
         if let Some(mut c) = self.pipewire.take() {
             let _ = c.kill();
@@ -181,6 +201,15 @@ fn worker(cfg: Config) -> (Handle, Receiver<AudioState>) {
     }))
     .expect("spawn");
     (h, rx)
+}
+
+/// Press a mute key; the channel gets whether nothing took the press.
+fn press(mute: &MuteControl, kind: Kind) -> Receiver<bool> {
+    let (tx, done) = mpsc::channel();
+    mute.press(kind, Box::new(move |pressed| {
+        let _ = tx.send(pressed.is_none());
+    }));
+    done
 }
 
 /// The first state that satisfies `pred` within `secs`; states that do not are skipped (and returned in `seen`).
@@ -326,7 +355,7 @@ fn the_menus_button_mutes_without_the_panels_mute_mode() {
     let (h, rx) = worker(st.config());
     expect(&rx, "first state", 10, |s| s.available && !s.muted);
     let mute = h.mute();
-    assert!(mute.press(Kind::Output).is_none(), "the key is plasma-pa's then");
+    assert_eq!(press(&mute, Kind::Output).try_recv(), Ok(true), "the key is plasma-pa's then");
     mute.set(Kind::Output, true);
     expect(&rx, "muted by the button", 5, |s| s.muted);
     assert!(st.oracle_sink().1);
@@ -336,38 +365,33 @@ fn the_menus_button_mutes_without_the_panels_mute_mode() {
     expect(&rx, "unmuted by the button", 5, |s| !s.muted);
 }
 
-/// A server that hangs and then dies with questions on their way: the pressed key's worker is let go, no request on the dead
-/// connection ends the worker, and the next server is found.
+/// A server that hangs and then dies with questions on their way: the press returns while the server is silent (its caller hears
+/// every shortcut of the panel), the outcome comes with the end of the connection, no request on the dead connection ends the
+/// worker, and the next server is found.
 #[test]
 fn a_mute_key_pressed_on_a_dying_server_is_let_go() {
     let Some(mut st) = Stack::new() else { return };
     st.start();
-    let mut cfg = st.config();
-    // the panel answers for mute: its state file is there (nothing of the session is read or written for it)
-    let state = st.dir.join("panel-state");
-    std::fs::create_dir_all(state.join("sky-panel")).expect("state");
-    std::fs::write(state.join("sky-panel/mute"), r#"{"output":{"on":false,"muted":[]},"microphone":{"on":false,"muted":[]}}"#).expect("state");
-    cfg.env.push(("HOME".into(), st.dir.display().to_string()));
-    cfg.env.push(("XDG_STATE_HOME".into(), state.display().to_string()));
-    let (h, rx) = worker(cfg);
+    let (h, rx) = worker(st.owned_config());
     // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
     let h = std::mem::ManuallyDrop::new(h);
     expect(&rx, "first state", 10, |s| s.available);
-    let pid = st.pulse.as_ref().expect("running").id().to_string();
-    assert!(Command::new("kill").args(["-STOP", &pid]).status().expect("kill").success());
-    let (mute, (tx, done)) = (h.mute(), mpsc::channel());
+    st.freeze_pulse();
+    let (mute, (tx, returned)) = (h.mute(), mpsc::channel());
     std::thread::spawn(move || {
-        let _ = tx.send(mute.press(Kind::Output).is_none());
+        let _ = tx.send(press(&mute, Kind::Output));
     });
-    assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "asked and waiting: the panel answers for mute here");
+    let done = returned.recv_timeout(HANG_GUARD).expect("the press waits for nobody");
+    // the server was stopped before the press: no answer can exist
+    assert_eq!(done.try_recv(), Err(TryRecvError::Empty), "asked: the panel answers for mute here");
     let mute = h.mute();
     for i in 0..3000 {
         mute.set(Kind::Microphone, i % 2 == 0);
     }
     st.stop_pulse(true);
-    assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true), "the key's worker waits no more");
+    assert_eq!(done.recv_timeout(HANG_GUARD), Ok(true), "the end of the connection is the outcome");
     expect(&rx, "unavailable", 5, |s| !s.available);
-    assert!(h.mute().press(Kind::Output).is_none(), "no server: answered at once");
+    assert_eq!(press(&h.mute(), Kind::Output).try_recv(), Ok(true), "no server: answered at once");
     st.start_pulse();
     expect(&rx, "the worker lives and finds the next server", 10, |s| s.available);
 }

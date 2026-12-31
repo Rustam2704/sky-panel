@@ -288,11 +288,38 @@ enum Msg {
     MuteEvent(u64, Kind, Operation, u32),
     /// a device's info; the last field is [`Conn::sets`] when its query was sent
     MuteDevice(u64, Kind, u32, Dev, u64),
-    MuteCommand(Kind, Option<bool>, Option<Sender<Option<Pressed>>>),
+    MuteCommand(Kind, Option<bool>, Option<KeyReply>),
     /// the default device's name, `None` when there is none or the server failed to say; the second number is the question's
     /// ([`Conn::asked`])
     MuteDefault(u64, u64, Kind, Option<bool>, Option<String>),
     Stop,
+}
+
+/// What a pressed mute key did; `None` = nothing took the press ([`MuteControl::press`]).
+pub type KeyOutcome = Box<dyn FnOnce(Option<Pressed>) + Send>;
+
+/// The outcome of one pressed mute key on its way through the worker: given exactly once, whatever becomes of the question. An
+/// answer gives it ([`KeyReply::answer`]); a reply dropped without one gives `None`. The ends of a question:
+/// * answered: the server named its default device, or none, or failed the question (`serve`, `Msg::MuteDefault`);
+/// * the worker does not own the mute state (`serve`, `Msg::MuteCommand`);
+/// * the connection is no longer ready when the question is to be sent ([`Conn::mute_default`] drops the reply);
+/// * still in the queue when the connection is lost (`run` empties the queue);
+/// * asked, and the connection ended first ([`Conn::asked`] is dropped with the connection);
+/// * still in the queue when the worker ends (the queue is dropped with its receiver);
+/// * sent to a worker that is gone (the message comes back in the error and is dropped in [`MuteControl::press`]);
+/// * the link is off ([`MuteLink::while_on`] drops the closure that owns the reply).
+struct KeyReply(Option<KeyOutcome>);
+
+impl KeyReply {
+    fn answer(mut self, pressed: Option<Pressed>) {
+        if let Some(done) = self.0.take() { done(pressed); }
+    }
+}
+
+impl Drop for KeyReply {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() { done(None); }
+    }
 }
 
 /// One round of the five queries, collecting.
@@ -340,10 +367,10 @@ struct Conn {
     /// "someone unmuted it" would end the mode. Such a reply is dropped: the command's own change event brings a fresh one.
     sets: u64,
     last_set: std::collections::HashMap<(Kind, u32), u64>,
-    /// Who waits for the outcome of a pressed mute key, by the number of the question sent for it. They live here and not in the
-    /// question's callback: the library never calls (nor frees) the callback of a question the server did not live to answer, and
-    /// the key's worker waited for ever. With the connection they are dropped, which ends their wait.
-    asked: std::collections::HashMap<u64, Sender<Option<Pressed>>>,
+    /// The outcomes of the pressed mute keys whose question is on its way, by the number of the question. They live here and not
+    /// in the question's callback: the library never calls (nor frees) the callback of a question the server did not live to
+    /// answer, and the outcome would never come. With the connection they are dropped, which is their «not taken».
+    asked: std::collections::HashMap<u64, KeyReply>,
     questions: u64,
 }
 
@@ -494,7 +521,7 @@ impl Conn {
     /// of a pressed mute. It is asked as a device by the server's alias and not as the server's info: a failed or unanswered question
     /// ends this list with an error, which is the answer «no device», while the binding asserts that a server's info is there and
     /// the assertion ends the panel.
-    fn mute_default(&mut self, kind: Kind, on: Option<bool>, reply: Option<Sender<Option<Pressed>>>) {
+    fn mute_default(&mut self, kind: Kind, on: Option<bool>, reply: Option<KeyReply>) {
         self.questions += 1;
         let (id, number, tx) = (self.id, self.questions, self.tx.clone());
         let asked = self.ready(|ctx| {
@@ -637,10 +664,13 @@ impl MuteLink {
 impl MuteControl {
     /// Tell `hook` now whether the worker answers for mute, and again at every change. One hook: a second replaces the first.
     pub fn subscribe(&self, hook: MuteHook) { self.connected.subscribe(hook); }
-    pub fn press(&self, kind: Kind) -> Option<Pressed> {
-        let (tx, rx) = mpsc::channel();
-        self.connected.while_on(|| self.tx.send(Msg::MuteCommand(kind, None, Some(tx))).ok()).flatten()?;
-        rx.recv().ok().flatten()
+    /// A pressed mute key. Returns at once; `done` gets the outcome, exactly once: what the press did, or `None` when nothing took
+    /// it (the worker does not answer for mute, there is no connection or no default device, or the server failed the question or
+    /// never answered it). It runs on the worker's thread, or on the caller's before `press` returns, when nobody is there to ask;
+    /// the link's lock is held then, so `done` must not call into the same `MuteControl`.
+    pub fn press(&self, kind: Kind, done: KeyOutcome) {
+        let reply = KeyReply(Some(done));
+        self.connected.while_on(move || { let _ = self.tx.send(Msg::MuteCommand(kind, None, Some(reply))); });
     }
     pub fn set(&self, kind: Kind, on: bool) { let _ = self.tx.send(Msg::MuteCommand(kind, Some(on), None)); }
 }
@@ -795,7 +825,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
                 log_mode_change(machine, kind, before);
             }
             Msg::MuteCommand(kind, on, reply) if owned => conn.mute_default(kind, on, reply),
-            Msg::MuteCommand(_, _, Some(reply)) => { let _ = reply.send(None); }
+            Msg::MuteCommand(_, _, Some(reply)) => reply.answer(None),
             Msg::MuteCommand(kind, Some(on), None) => conn.mute_plain(kind, on),
             Msg::MuteDefault(g, number, kind, on, name) if g == id && owned => {
                 let index = name.as_deref().and_then(|name| machine.default_index(kind, name));
@@ -803,7 +833,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
                 let (effects, pressed) = match on { Some(on) => (machine.set(kind, on, index), None), None => machine.press(kind, index) };
                 conn.mute_effects(&effects, machine, env);
                 log_mode_change(machine, kind, before);
-                if let Some(reply) = conn.asked.remove(&number) { let _ = reply.send(pressed); }
+                if let Some(reply) = conn.asked.remove(&number) { reply.answer(pressed); }
             }
             Msg::Part(g, p) if g == id => {
                 round.add(p);
