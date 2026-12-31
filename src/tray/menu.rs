@@ -239,7 +239,9 @@ pub struct MenuView {
 }
 
 impl MenuView {
+    /// The root is the node asked for with 0, whatever id its answer names.
     pub fn new(root: MenuItem) -> MenuView {
+        let root = MenuItem { id: 0, ..root };
         let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, pointer: None, limit: None, window_width: None, scroll: 0.0 };
         view.rebuild_rows();
         view
@@ -268,16 +270,17 @@ impl MenuView {
         Self::node(&self.root, &self.stack)
     }
 
-    /// A `GetLayout(parent)` answer: replaces that node's subtree (the whole menu when `parent` is the root). A menu that changed under
-    /// the open list keeps the submenu the user is in while it still exists.
+    /// A `GetLayout(parent)` answer: the children of that node (the whole menu when `parent` is 0, the root). The node itself keeps its id
+    /// and its properties, as in the original (`DBusMenuImporter::slotGetLayoutFinished` reads the children only, for the id it asked
+    /// with): Qt sends the root of such an answer without any. A menu that changed under the open list keeps the submenu the user is in
+    /// while it still exists.
     pub fn apply(&mut self, parent: i32, layout: MenuItem) {
         self.awaited.take_if(|(id, _)| *id == parent);
-        if parent == self.root.id {
-            self.root = layout;
+        if parent == 0 {
+            self.root.children = layout.children;
         } else if let Some(n) = Self::node_mut(&mut self.root, parent) {
-            let submenu = n.submenu;
-            *n = layout;
-            n.submenu = submenu || !n.children.is_empty();
+            n.children = layout.children;
+            n.submenu |= !n.children.is_empty();
         }
         // leave submenus that are gone
         while !self.stack.is_empty() && Self::node(&self.root, &self.stack).id != *self.stack.last().unwrap_or(&0) {
@@ -980,6 +983,34 @@ mod tests {
         v.apply(0, MenuItem { id: 0, enabled: true, visible: true, children: vec![leaf(2, "Open")], ..MenuItem::default() });
         assert_eq!(v.depth(), 0, "the submenu is gone: back to the top");
         assert_eq!(v.rows(), [Row::Item(leaf(2, "Open"))]);
+    }
+
+    // Qt answers `GetLayout(id)` with a root that has the id and no properties; a broken program may name another id
+    #[test]
+    fn the_answer_for_a_submenu_brings_its_children_and_leaves_the_entry_as_it_is() {
+        let answer = |id: i32| item_from(id, &HashMap::new(), vec![leaf(13, "Only")]);
+        for id in [10, 0, 77] {
+            let mut v = MenuView::new(sample());
+            assert_eq!(v.pick(2), Pick::Enter(10));
+            v.apply(10, answer(id));
+            assert_eq!(v.rows(), [Row::Back("More".into()), Row::Item(leaf(13, "Only"))], "answered as {id}");
+            assert_eq!((v.depth(), v.current().id), (1, 10), "answered as {id}");
+            assert_eq!((v.pick(0), v.pick(2)), (Pick::Back, Pick::Enter(10)), "the entry is asked for by its own id");
+        }
+        let entry = MenuItem { enabled: false, toggle: Toggle::Check(true), icon_name: "folder".into(), ..leaf(10, "More") };
+        let mut v = MenuView::new(MenuItem { children: vec![entry.clone()], ..sample() });
+        v.apply(10, answer(10));
+        assert_eq!(v.rows(), [Row::Item(MenuItem { submenu: true, children: vec![leaf(13, "Only")], ..entry.clone() })], "it has children now");
+        v.apply(10, MenuItem { children: Vec::new(), ..answer(10) });
+        assert_eq!(v.rows(), [Row::Item(MenuItem { submenu: true, ..entry })], "it was a submenu");
+    }
+
+    #[test]
+    fn the_root_is_the_node_asked_for_with_0_whatever_its_answer_calls_it() {
+        let mut v = MenuView::new(MenuItem { id: 5, ..sample() });
+        assert_eq!(v.current().id, 0);
+        v.apply(0, MenuItem { id: 7, children: vec![leaf(2, "Open")], ..sample() });
+        assert_eq!((v.current().id, v.rows()), (0, &[Row::Item(leaf(2, "Open"))][..]));
     }
 
     #[test]
