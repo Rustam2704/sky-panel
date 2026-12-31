@@ -14,7 +14,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -701,15 +701,22 @@ fn a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent() {
     h.stop();
 }
 
+/// The clock stands still until the test has the first snapshot and runs from then on: the reading is 0.7 s short of the three hours at the
+/// worker's first look, however late that look comes. The dim is due by the deadline the worker takes from the running clock when it is
+/// nudged; the test does nothing after the nudge.
 #[test]
 fn the_dim_arrives_as_an_event_at_three_hours() {
     let (_dir, paths) = sandbox("dim");
-    let fetched = weather::wall_now() - weather::STALE_AFTER + 0.7;
-    put(&paths.cache, &cache_text(12.4, fetched));
+    let (t, runs) = (weather::wall_now(), Arc::new(OnceLock::<Instant>::new()));
+    let since = Arc::clone(&runs);
+    let now = move || t + since.get().map_or(0.0, |start| start.elapsed().as_secs_f64());
+    put(&paths.cache, &cache_text(12.4, t - weather::STALE_AFTER + 0.7));
     let fake = Fake::new(None); // stale (> 15 min): a fetch is tried and fails: backoff
-    let (h, rx) = start(&paths, &fake, real_now());
+    let (h, rx) = start(&paths, &fake, Arc::new(now));
     let first = rx.recv_timeout(Duration::from_secs(2)).expect("first");
     assert!(!first.stale);
+    runs.set(Instant::now()).expect("the clock starts once");
+    h.nudge();
     let dim = wait_for(&rx, 3.0, |s| s.stale).expect("the dimmed snapshot"); // parity: D2-160
     assert!(dim.reading.is_some() && dim.offline);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
