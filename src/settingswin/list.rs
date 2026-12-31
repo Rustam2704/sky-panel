@@ -31,10 +31,18 @@ pub enum ListOut {
 
 #[derive(Clone, Debug)]
 struct Drag {
-    /// index in the given rows where the drag started
+    /// the keys of the rows the drag began on: `from` and `order` are numbers of these rows and of no others
+    keys: Vec<String>,
+    /// the held row
     from: usize,
     /// display order: indices into the given rows
     order: Vec<usize>,
+}
+
+impl Drag {
+    fn is_of(&self, rows: &[Row]) -> bool {
+        self.keys.iter().eq(rows.iter().map(|row| &row.key))
+    }
 }
 
 #[derive(Default)]
@@ -97,8 +105,8 @@ impl Gui<'_> {
         let off = self.scroll_offset(id ^ 0x11, r, ROW_H * rows.len() as f64);
         let hit_list = self.hit(r);
         let pointer = self.st.pointer;
-        // the rows were changed under a held handle (one removed, the file read again): the order it was dragging is of other rows
-        if self.st.list.drag.as_ref().is_some_and(|d| d.order.len() != rows.len()) {
+        // the rows were changed under a held handle (one removed, or put in another place): the drag was of the rows as they were
+        if self.st.list.drag.as_ref().is_some_and(|d| !d.is_of(rows)) {
             self.st.list.drag = None;
         }
         let row_at = |y: f64| -> Option<usize> {
@@ -113,7 +121,11 @@ impl Gui<'_> {
                     let in_handle = x < r.x + HANDLE_W;
                     let in_box = !in_handle && x < r.x + HANDLE_W + BOX_W;
                     if in_handle && !rows[i].fixed {
-                        self.st.list.drag = Some(Drag { from: i, order: (0..rows.len()).collect() });
+                        self.st.list.drag = Some(Drag {
+                            keys: rows.iter().map(|row| row.key.clone()).collect(),
+                            from: i,
+                            order: (0..rows.len()).collect(),
+                        });
                         self.st.active = Some(id);
                     } else if !in_handle && !in_box {
                         self.st.list.press = Some(i);
@@ -165,6 +177,8 @@ impl Gui<'_> {
                             && !crosses_fixed(&f, i, to)
                         {
                             outs.push(ListOut::Moved { from: i, to });
+                            // the rows change with this: a handle held meanwhile has no drag of the new ones
+                            self.st.list.drag = None;
                         }
                         self.consume();
                     }
@@ -278,6 +292,122 @@ fn row_at_clamped(y: f64, r: Rect, off: f64, n: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::sessionconfig::SessionConfig;
+    use crate::settingswin::input::Mods;
+    use crate::settingswin::kit::{GuiState, Pal, Pass};
+    use crate::wayland::surfaces::Ui;
+    use tiny_skia::Pixmap;
+
+    const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+
+    /// The list alone in a window, with the rows its caller holds.
+    struct Bench {
+        ui: Ui,
+        pixmap: Pixmap,
+        state: GuiState,
+        pal: Pal,
+        rows: Vec<Row>,
+        selected: String,
+    }
+
+    impl Bench {
+        fn new(keys: &[&str], selected: &str) -> Self {
+            let env = |key: &str| std::env::var(key).ok();
+            let session = SessionConfig::read(&env);
+            Self {
+                ui: Ui::load(&env, THEME, &session).expect("ui"),
+                pixmap: Pixmap::new(300, 400).unwrap(),
+                state: GuiState::default(),
+                pal: Pal::sky_menu(THEME),
+                rows: keys.iter().map(|k| Row { key: k.to_string(), label: k.to_string(), detail: String::new(), vis: true, fixed: false }).collect(),
+                selected: selected.into(),
+            }
+        }
+
+        fn send(&mut self, ev: Ev, mods: Mods) -> Vec<ListOut> {
+            let mut g = Gui::new(&mut self.ui, &mut self.pixmap, &mut self.state, &self.pal, Pass { dpr: 1.0, ev: Some(ev), mods, paint: false });
+            let outs = g.row_list("list", Rect::new(0.0, 0.0, 300.0, 400.0), &self.rows, &self.selected);
+            g.finish();
+            outs
+        }
+
+        /// The middle of the drag handle at the place `pos` of the list.
+        fn handle(pos: usize) -> (f64, f64) {
+            (HANDLE_W / 2.0, (pos as f64 + 0.5) * ROW_H)
+        }
+
+        fn hold(&mut self, pos: usize) {
+            let (x, y) = Self::handle(pos);
+            assert_eq!(self.send(Ev::Down(x, y), Mods::default()), []);
+        }
+
+        fn drag_to(&mut self, pos: usize) {
+            let (x, y) = Self::handle(pos);
+            assert_eq!(self.send(Ev::Move(x, y), Mods::default()), []);
+        }
+
+        fn release(&mut self, pos: usize) -> Vec<ListOut> {
+            let (x, y) = Self::handle(pos);
+            self.send(Ev::Up(x, y), Mods::default())
+        }
+
+        fn alt_down(&mut self) -> Vec<ListOut> {
+            let alt = Mods { alt: true, ..Mods::default() };
+            self.send(Ev::Key(Key::Down, alt), alt)
+        }
+
+        /// What a page does with a `Moved`.
+        fn apply(&mut self, from: usize, to: usize) {
+            let row = self.rows.remove(from);
+            self.rows.insert(to, row);
+        }
+    }
+
+    #[test]
+    fn a_dragged_row_is_dropped_where_it_is_held() {
+        let mut b = Bench::new(&["a", "b", "c", "d"], "a");
+        b.hold(1);
+        b.drag_to(3);
+        // the same rows with other words and another box (the file read again) are the same rows
+        b.rows[0].vis = false;
+        b.rows[1].label = "B".into();
+        assert_eq!(b.release(3), [ListOut::Moved { from: 1, to: 3 }]);
+    }
+
+    #[test]
+    fn alt_and_an_arrow_under_a_held_handle_end_the_drag() {
+        // «b» is held and brought to the end, «a» is the chosen row and is moved by the keys
+        let mut b = Bench::new(&["a", "b", "c", "d"], "a");
+        b.hold(1);
+        b.drag_to(3);
+        assert_eq!(b.alt_down(), [ListOut::Moved { from: 0, to: 1 }]);
+        b.apply(0, 1);
+        assert_eq!(b.release(3), [], "the release moved a row that nobody holds");
+
+        // the held row is the chosen one: after the move its old number is another row's
+        let mut b = Bench::new(&["a", "b", "c", "d"], "a");
+        b.hold(0);
+        assert_eq!(b.alt_down(), [ListOut::Moved { from: 0, to: 1 }]);
+        b.apply(0, 1);
+        b.drag_to(2);
+        assert_eq!(b.release(2), [], "the release moved a row that nobody holds");
+
+        // the caller has not applied the move yet when the button goes up
+        let mut b = Bench::new(&["a", "b", "c", "d"], "a");
+        b.hold(1);
+        b.drag_to(3);
+        assert_eq!(b.alt_down(), [ListOut::Moved { from: 0, to: 1 }]);
+        assert_eq!(b.release(3), [], "the drag outlived the move by the keys");
+    }
+
+    #[test]
+    fn rows_put_in_another_order_under_a_held_handle_end_the_drag() {
+        let mut b = Bench::new(&["a", "b", "c", "d"], "a");
+        b.hold(1);
+        b.drag_to(3);
+        b.apply(0, 2);
+        assert_eq!(b.release(3), [], "the release moved a row that nobody holds");
+    }
 
     #[test]
     fn a_move_across_a_fixed_row_is_refused() {
@@ -300,7 +430,7 @@ mod tests {
     #[test]
     fn cancelled_gesture_discards_drag_and_press() {
         let mut state = ListState {
-            drag: Some(Drag { from: 0, order: vec![1, 0] }),
+            drag: Some(Drag { keys: vec!["a".into(), "b".into()], from: 0, order: vec![1, 0] }),
             press: Some(0),
         };
         state.cancel_gesture();
