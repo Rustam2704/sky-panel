@@ -327,9 +327,10 @@ impl Gui<'_> {
         if out.changed && self.focused(cid) {
             self.st.combo_open = Some(cid);
         }
-        if combo_lost_focus(self.st.combo_open, cid, self.st.focus, arrow_id)
-            && !self.st.captures.iter().any(|c| c.contains(self.st.pointer))
-        {
+        // a question over the window owns the keys and the pointer, so the list under it goes away
+        let left = combo_lost_focus(self.st.combo_open, cid, self.st.focus, arrow_id)
+            && !self.st.captures.iter().any(|c| c.contains(self.st.pointer));
+        if left || (self.blocked && self.st.combo_open == Some(cid)) {
             self.st.combo_open = None;
         }
         if matches!(self.ev, Some(Ev::Key(Key::Escape, _))) && self.st.combo_open == Some(cid) {
@@ -600,5 +601,46 @@ mod tests {
         let up = combo_pass(&mut st, &mut text, Some(Ev::Up(30.0, 50.0)));
         assert!(!up.finished && !up.changed);
         assert_eq!(text, "");
+    }
+
+    /// A pass of a window with a question over it, as the settings window draws one: the page with its combo is blocked, then the
+    /// question's button, which lies where the combo's list was, is not. Returns (the page took the event, the button was clicked).
+    fn pass_under_a_question(st: &mut GuiState, text: &mut String, ev: Option<Ev>) -> (bool, bool) {
+        const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, THEME, &session).expect("ui");
+        let pal = Pal::from_theme(THEME);
+        let mut pm = Pixmap::new(240, 140).expect("pixmap");
+        let mut g = Gui::new(&mut ui, &mut pm, st, &pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: true });
+        g.blocked = true;
+        g.combo("choice", Rect::new(10.0, 10.0, 200.0, 34.0), text, &["Alpha".into(), "Beta".into()], true);
+        let taken = g.consumed_already();
+        g.blocked = false;
+        g.draw_popups();
+        let clicked = g.button("question", Rect::new(20.0, 50.0, 100.0, 30.0), None, "Apply", true);
+        g.finish();
+        (taken, clicked)
+    }
+
+    #[test]
+    fn a_question_over_the_window_gets_the_first_escape_not_the_combo_under_it() {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        open_combo(&mut st, &mut text);
+        let (taken, _) = pass_under_a_question(&mut st, &mut text, Some(Ev::Key(Key::Escape, Mods::default())));
+        assert!(!taken, "the blocked combo took the key of the question");
+        assert!(st.combo_open.is_none());
+    }
+
+    #[test]
+    fn a_question_over_the_window_closes_the_list_that_lay_over_its_button() {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        open_combo(&mut st, &mut text);
+        pass_under_a_question(&mut st, &mut text, None);
+        assert!(st.combo_open.is_none(), "a blocked combo has no open list");
+        pass_under_a_question(&mut st, &mut text, Some(Ev::Down(30.0, 60.0)));
+        let (_, clicked) = pass_under_a_question(&mut st, &mut text, Some(Ev::Up(30.0, 60.0)));
+        assert!(clicked, "the button under the place of the list does not answer");
+        assert_eq!(text, "", "no row was chosen");
     }
 }
