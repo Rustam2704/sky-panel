@@ -161,6 +161,12 @@ impl Stack {
         assert!(Command::new("kill").args(["-STOP", &pid]).status().expect("kill").success());
     }
 
+    /// ...and works again.
+    fn thaw_pulse(&self) {
+        let pid = self.pulse.as_ref().expect("running").id().to_string();
+        assert!(Command::new("kill").args(["-CONT", &pid]).status().expect("kill").success());
+    }
+
     fn stop_pipewire(&mut self) {
         if let Some(mut c) = self.pipewire.take() {
             let _ = c.kill();
@@ -394,6 +400,30 @@ fn a_mute_key_pressed_on_a_dying_server_is_let_go() {
     assert_eq!(press(&h.mute(), Kind::Output).try_recv(), Ok(true), "no server: answered at once");
     st.start_pulse();
     expect(&rx, "the worker lives and finds the next server", 10, |s| s.available);
+}
+
+/// A server that hangs and does not die: the library gives the question up, the press is answered «not taken», and the connection
+/// stays. The test takes the library's reply timeout, about 30 s: nothing else makes the library fail one question.
+#[test]
+fn a_question_the_server_never_answers_is_given_up_by_the_library() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let (h, rx) = worker(st.owned_config());
+    // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
+    let h = std::mem::ManuallyDrop::new(h);
+    let first = expect(&rx, "first state", 10, |s| s.available);
+    st.freeze_pulse();
+    let asked = Instant::now();
+    assert_eq!(press(&h.mute(), Kind::Output).recv_timeout(Duration::from_secs(45)), Ok(true), "the question was not given up");
+    println!("given up after {:?}", asked.elapsed());
+    // the library failed the question and not the connection: the server that works again is heard over the same one
+    st.thaw_pulse();
+    st.pactl(&["set-sink-volume", "t1", "33%"]);
+    expect(&rx, "the volume of the server that works again", 10, |s| {
+        assert_eq!(s.connection, first.connection, "the connection was lost");
+        s.volume == 33
+    });
+    st.stop_pulse(true);
 }
 
 // the aliases of the original against the LIVE server (read-only queries): `cargo test -- --ignored live_server_equals_pactl`
