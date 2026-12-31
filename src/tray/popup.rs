@@ -119,7 +119,16 @@ impl Dispatch2<XdgActivationTokenV1, App> for TokenData {
     }
 }
 
-/// The picture a popup owes the screen: the last one could not be sent (every buffer still held, the pool failed). The compositor's
+/// Why a picture did not go out.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PictureError {
+    /// Every buffer is still held by the compositor. One comes back and a frame follows, so the picture is owed (`Debt`).
+    Busy,
+    /// The picture or its buffer cannot be made. No frame cures that: nothing is owed, and the popup is to be closed.
+    Failed(String),
+}
+
+/// The picture a popup owes the screen: the last one could not be sent, every buffer was still held. The compositor's
 /// frame callback pays it: the popup is painted again from the state as it is then. Every picture that goes out asks for a callback
 /// unless one is outstanding, so after a burst of changes one is on its way (`Pacer` of `wayland/layer.rs` is the bar's; there a commit
 /// also waits for the callback, here every change is painted at once).
@@ -134,7 +143,7 @@ struct Debt {
     shown: bool,
 }
 
-/// What a picture that could not be sent leaves behind.
+/// What a picture that found no free buffer leaves behind.
 #[derive(Debug, PartialEq, Eq)]
 struct Missed {
     /// nothing was owed before: the failure is told once, not on every retry
@@ -174,7 +183,8 @@ impl Debt {
         self.owed
     }
 
-    /// The picture that was owed is of no use any more (a new size): the next one is due anyway, with its own callback.
+    /// The picture that was owed is of no use any more. After a new size the next one is due anyway, with its own callback; after a
+    /// failure that no callback cures none is.
     fn forget(&mut self) {
         self.wait = None;
         self.owed = false;
@@ -294,9 +304,10 @@ impl PopupSurface {
     }
 
     /// Draw the picture (`paint` gets the pixmap of the whole buffer and the dpr) and commit it. Nothing before the first configure. A
-    /// picture that could not be sent is owed from then on ([`Self::frame_done`]); the error is returned on the way into that state only,
-    /// not for every picture missed until one goes out.
-    pub fn present(&mut self, qh: &QueueHandle<App>, pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), String> {
+    /// picture that found every buffer held is owed from then on ([`Self::frame_done`]); [`PictureError::Busy`] is returned on the way into
+    /// that state only, not for every picture missed until one goes out. [`PictureError::Failed`] is returned every time and owes nothing:
+    /// the caller closes the popup.
+    pub fn present(&mut self, qh: &QueueHandle<App>, pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), PictureError> {
         if !self.configured {
             return Ok(());
         }
@@ -310,32 +321,38 @@ impl PopupSurface {
                 self.surface.commit();
                 Ok(())
             }
-            Err(e) => {
+            Err(PictureError::Busy) => {
                 let missed = self.debt.missed();
                 if let Some(wait) = missed.ask {
                     // an empty commit carries the request
                     self.surface.frame(qh, PopupFrame { id: self.id, wait });
                     self.surface.commit();
                 }
-                if missed.first { Err(e) } else { Ok(()) }
+                if missed.first { Err(PictureError::Busy) } else { Ok(()) }
+            }
+            Err(e @ PictureError::Failed(_)) => {
+                self.debt.forget();
+                Err(e)
             }
         }
     }
 
     /// Paint, write the picture into a free buffer and attach it.
-    fn attach_picture(&mut self, size: (u32, u32), pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), String> {
+    fn attach_picture(&mut self, size: (u32, u32), pool: &mut SlotPool, paint: impl FnOnce(&mut tiny_skia::Pixmap, f64)) -> Result<(), PictureError> {
         if self.canvas.as_ref().map(Canvas::size) != Some(size) {
             self.canvas = Canvas::new(size);
         }
         let dpr = self.dpr();
-        let Some(canvas) = self.canvas.as_mut() else { return Err(format!("cannot make a {}x{} picture", size.0, size.1)) };
+        let Some(canvas) = self.canvas.as_mut() else {
+            return Err(PictureError::Failed(format!("cannot make a {}x{} picture", size.0, size.1)));
+        };
         paint(&mut canvas.pixmap, dpr);
         let index = match canvas.take(pool, &Damage::of(IRect::full(size))) {
             Ok(i) => i,
-            Err(BufferError::Busy) => return Err("every buffer is still held".into()),
-            Err(BufferError::Create(e)) => return Err(e),
+            Err(BufferError::Busy) => return Err(PictureError::Busy),
+            Err(BufferError::Create(e)) => return Err(PictureError::Failed(e)),
         };
-        canvas.buffer(index).attach_to(&self.surface).map_err(|e| e.to_string())
+        canvas.buffer(index).attach_to(&self.surface).map_err(|e| PictureError::Failed(e.to_string()))
     }
 
     /// The compositor has shown a frame (the callback asked for as `wait`): true = a picture is owed, the caller paints the popup again.
@@ -404,7 +421,7 @@ mod tests {
             Silent { peer, conn, queue, pool, popup }
         }
 
-        fn present(&mut self) -> Result<(), String> {
+        fn present(&mut self) -> Result<(), PictureError> {
             self.popup.present(&self.queue.handle(), &mut self.pool, |_, _| {})
         }
 
@@ -484,5 +501,49 @@ mod tests {
         assert_eq!(d.missed(), Missed { first: false, ask: None });
         let wait = d.sent().expect("the first picture that goes out asks for a callback");
         assert!(!d.done(wait), "it paid what was owed");
+    }
+
+    /// A picture that cannot be made at all is no debt: no callback cures it. Before a first picture it is told every time, for the
+    /// popup to be closed.
+    #[test]
+    fn a_first_picture_that_cannot_be_made_owes_nothing() {
+        let mut s = Silent::new();
+        s.popup.size = (0, 0); // no picture has this size
+        for _ in 0..2 {
+            assert!(matches!(s.present(), Err(PictureError::Failed(_))), "told every time");
+            assert!(!s.popup.debt.owed, "nothing is owed");
+            assert_eq!(s.popup.debt.wait, None, "no callback is waited for");
+        }
+        assert_eq!(s.frame_requests(), 0);
+    }
+
+    /// The same after a picture that went out: no callback is asked for, so the popup is not painted again at every frame.
+    #[test]
+    fn a_later_picture_that_cannot_be_made_owes_nothing_and_asks_for_no_frame() {
+        let mut s = Silent::new();
+        assert!(s.present().is_ok());
+        assert_eq!(s.frame_requests(), 1, "the callback of the picture that went out");
+        let wait = s.popup.debt.wait.expect("it is outstanding");
+        assert!(!s.popup.frame_done(wait));
+        s.popup.size = (0, 0);
+        for _ in 0..2 {
+            assert!(matches!(s.present(), Err(PictureError::Failed(_))), "told every time");
+            assert_eq!(s.frame_requests(), 0, "no frame is asked for");
+            assert!(!s.popup.debt.owed, "nothing is owed");
+        }
+    }
+
+    /// A picture owed for want of a free buffer, which then cannot be made: the debt ends there.
+    #[test]
+    fn an_owed_picture_that_cannot_be_made_is_owed_no_more() {
+        let mut s = Silent::new();
+        while s.present().is_ok() {}
+        s.frame_requests();
+        let wait = s.popup.debt.wait.expect("a callback is outstanding while a picture is owed");
+        assert!(s.popup.frame_done(wait), "the popup is painted again");
+        s.popup.size = (0, 0);
+        assert!(matches!(s.present(), Err(PictureError::Failed(_))), "another failure than the one told before");
+        assert!(!s.popup.debt.owed, "nothing is owed");
+        assert_eq!(s.frame_requests(), 0, "no frame is asked for");
     }
 }

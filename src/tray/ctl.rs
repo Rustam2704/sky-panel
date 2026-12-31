@@ -28,7 +28,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use super::grid::{Grid, IconCache, Look, Shape};
 use super::menu::{Fonts, MenuEvent, MenuView, Pick};
-use super::popup::{default_adjust, Parent, Place, PopupGlobals, PopupSurface, TokenData};
+use super::popup::{default_adjust, Parent, PictureError, Place, PopupGlobals, PopupSurface, TokenData};
 use super::{Action, Host, HostEvent, ItemData, LiveItem};
 use crate::data::markup;
 use crate::data::sessionconfig::SessionConfig;
@@ -702,48 +702,63 @@ impl TrayCtl {
         }
     }
 
-    /// Repaint the grid popup.
-    fn draw_grid(&mut self, env: &mut Env<'_>) {
-        let Some(g) = self.grid.as_mut() else { return };
+    /// Repaint the grid popup. One whose picture cannot be made closes, with what hangs from it.
+    #[must_use]
+    fn draw_grid(&mut self, env: &mut Env<'_>) -> Outcome {
+        let Some(g) = self.grid.as_mut() else { return Outcome::default() };
         let (grid, look, items, cache) = (&g.grid, &self.look, &self.items, &mut self.cache);
-        if let Err(e) = g.surface.present(env.qh, env.pool, |pm, dpr| grid.paint(pm, dpr, look, items, cache)) {
-            log::error("tray-paint-failed", &[("popup", "grid"), ("error", &e)]);
-        }
+        let sent = g.surface.present(env.qh, env.pool, |pm, dpr| grid.paint(pm, dpr, look, items, cache));
+        if picture_lost("grid", sent) { self.close_grid("picture-failed") } else { Outcome::default() }
     }
 
+    /// Repaint the grid popup after `tips`, the tooltip changes of what is repainted: those of its closing, if it closes, follow them.
+    fn draw_grid_after(&mut self, env: &mut Env<'_>, mut tips: Vec<TipChange>) -> Outcome {
+        let drawn = self.draw_grid(env);
+        tips.extend(drawn.tips);
+        Outcome { tips, ..drawn }
+    }
+
+    /// Repaint the menu popup. One whose picture cannot be made closes.
     fn draw_menu(&mut self, env: &mut Env<'_>) {
         let Some(m) = self.menu.as_mut() else { return };
         let size = m.surface.size();
         let (view, look, fonts) = (&mut m.view, &self.look, &mut self.fonts);
-        if let Err(e) = m.surface.present(env.qh, env.pool, |pm, dpr| view.paint(pm, dpr, (f64::from(size.0), f64::from(size.1)), look, fonts.as_mut())) {
-            log::error("tray-paint-failed", &[("popup", "menu"), ("error", &e)]);
+        let sent = m.surface.present(env.qh, env.pool, |pm, dpr| view.paint(pm, dpr, (f64::from(size.0), f64::from(size.1)), look, fonts.as_mut()));
+        if picture_lost("menu", sent) {
+            self.close_menu("picture-failed");
         }
     }
 
     /// `xdg_surface.configure` of a popup: the first one lets the picture out.
-    pub fn configured(&mut self, env: &mut Env<'_>, id: u32) {
+    #[must_use]
+    pub fn configured(&mut self, env: &mut Env<'_>, id: u32) -> Outcome {
         if let Some(g) = self.grid.as_mut().filter(|g| g.surface.id == id) {
             let first = !g.surface.is_configured();
             g.surface.mark_configured();
             if first {
                 log::info("tray-popup", &[("state", "mapped"), ("cells", &self.model.entries().len().to_string())]);
             }
-            self.draw_grid(env);
-        } else if let Some(m) = self.menu.as_mut().filter(|m| m.surface.id == id) {
+            return self.draw_grid(env);
+        }
+        if let Some(m) = self.menu.as_mut().filter(|m| m.surface.id == id) {
             m.surface.mark_configured();
             self.draw_menu(env);
         }
+        Outcome::default()
     }
 
     /// The frame callback of a popup: a picture that could not be sent is painted again, from the state as it is now. A callback of a
     /// popup that is gone finds nobody.
-    pub fn frame_done(&mut self, env: &mut Env<'_>, id: u32, wait: u32) {
+    #[must_use]
+    pub fn frame_done(&mut self, env: &mut Env<'_>, id: u32, wait: u32) -> Outcome {
         let owes = |s: &mut PopupSurface| s.id == id && s.frame_done(wait);
         if self.grid.as_mut().is_some_and(|g| owes(&mut g.surface)) {
-            self.draw_grid(env);
-        } else if self.menu.as_mut().is_some_and(|m| owes(&mut m.surface)) {
+            return self.draw_grid(env);
+        }
+        if self.menu.as_mut().is_some_and(|m| owes(&mut m.surface)) {
             self.draw_menu(env);
         }
+        Outcome::default()
     }
 
     /// `xdg_popup.configure`: where the compositor put it (logged: the bench checks the position).
@@ -838,7 +853,7 @@ impl TrayCtl {
             }
         }
         if changed {
-            self.draw_grid(env);
+            return self.draw_grid_after(env, tips);
         }
         Outcome { closed_panel: None, tips }
     }
@@ -867,8 +882,7 @@ impl TrayCtl {
                         g.wheel.reset();
                     }
                     let tips = self.tip_changes(before, c);
-                    self.draw_grid(env);
-                    return Outcome { closed_panel: None, tips };
+                    return self.draw_grid_after(env, tips);
                 }
             }
             Ev::Leave => {
@@ -877,16 +891,15 @@ impl TrayCtl {
                 if g.grid.set_hover(None) {
                     g.wheel.reset();
                     let tips = self.tip_changes(before, None);
-                    self.draw_grid(env);
-                    return Outcome { closed_panel: None, tips };
+                    return self.draw_grid_after(env, tips);
                 }
-                if pressed_changed { self.draw_grid(env); }
+                if pressed_changed { return self.draw_grid(env); }
             }
             Ev::Cancel => {
                 g.held.cancel();
                 let pressed_changed = g.grid.set_pressed(None);
                 g.wheel.reset();
-                if pressed_changed { self.draw_grid(env); }
+                if pressed_changed { return self.draw_grid(env); }
             }
             // `StatusNotifierItem.qml:77-85`: both axes, each only when its `angleDelta` is not 0
             Ev::Wheel { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "vertical"),
@@ -894,13 +907,19 @@ impl TrayCtl {
             Ev::Button { button, down: true, pos } => {
                 let c = cell(g, pos);
                 g.held.press(button, c);
-                if g.grid.set_pressed(c) { self.draw_grid(env); }
-                return Outcome { closed_panel: None, tips: vec![TipChange::Press] };
+                let tips = vec![TipChange::Press];
+                if g.grid.set_pressed(c) { return self.draw_grid_after(env, tips); }
+                return Outcome { closed_panel: None, tips };
             }
             Ev::Button { button, down: false, pos } => {
                 let c = cell(g, pos);
                 let clicked = g.held.release(button, c);
-                if g.grid.set_pressed(None) { self.draw_grid(env); }
+                if g.grid.set_pressed(None) {
+                    let drawn = self.draw_grid(env);
+                    if drawn.closed_panel.is_some() {
+                        return drawn; // the cell went with the grid
+                    }
+                }
                 if let Some(clicked) = clicked {
                     return self.cell_click(env, clicked, button);
                 }
@@ -1218,6 +1237,17 @@ impl TrayCtl {
     }
 }
 
+/// Tell the journal of a picture that did not go out: true = it cannot be made at all, and the popup is to be closed.
+fn picture_lost(popup: &str, sent: Result<(), PictureError>) -> bool {
+    let (lost, error) = match sent {
+        Ok(()) => return false,
+        Err(PictureError::Busy) => (false, "every buffer is still held".to_owned()),
+        Err(PictureError::Failed(e)) => (true, e),
+    };
+    log::error("tray-paint-failed", &[("popup", popup), ("error", &error)]);
+    lost
+}
+
 /// The tooltip lines of an item (`StatusNotifierItem.qml:19-22`): `text` = `Title`, else `ToolTipTitle`; the dialog's main text is the
 /// `ToolTipTitle` when it differs from `text`, its sub text the `ToolTipSubTitle`. The grid draws no label under the icon (mockup 0.13), so
 /// the tooltip carries `text` as its first line. Markup (`Text.AutoText`) is reduced to its text.
@@ -1448,11 +1478,13 @@ impl App {
     }
 
     pub(crate) fn tray_popup_configured(&mut self, id: u32) {
-        self.tray_with_env(|t, env| t.configured(env, id));
+        let out = self.tray_with_env(|t, env| t.configured(env, id));
+        self.tray_outcome(out);
     }
 
     pub(crate) fn tray_popup_frame(&mut self, id: u32, wait: u32) {
-        self.tray_with_env(|t, env| t.frame_done(env, id, wait));
+        let out = self.tray_with_env(|t, env| t.frame_done(env, id, wait));
+        self.tray_outcome(out);
     }
 
     pub(crate) fn tray_popup_placed(&mut self, id: u32, rect: (i32, i32, i32, i32)) {
@@ -2003,5 +2035,13 @@ mod tests {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
         t.repositioned(99, 1);
         assert!(t.grid.is_none());
+    }
+
+    /// Only a picture that cannot be made closes its popup: one that waits for a free buffer comes with a later frame.
+    #[test]
+    fn only_a_picture_that_cannot_be_made_closes_the_popup() {
+        assert!(!picture_lost("grid", Ok(())));
+        assert!(!picture_lost("grid", Err(PictureError::Busy)));
+        assert!(picture_lost("grid", Err(PictureError::Failed("no memory".into()))));
     }
 }
