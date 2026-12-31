@@ -1323,6 +1323,7 @@ fn refused_save(closed: bool) -> (Arc<Fake>, Menu) {
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
     wait_actions(&fake, 1);
+    calls_ended(&handle, 0);
     let trial = trying(with_gamma(), "Gamma");
     fake.state(trial.clone(), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
@@ -1880,6 +1881,7 @@ fn start_beta(fake: &Arc<Fake>, timeout: Duration) -> Menu {
 /// had worked, stops NetworkManager's own retries (an `Update2` with no settings).
 fn assert_refused(fake: &Fake, handle: &Menu) {
     let actions = wait_actions(fake, 3);
+    calls_ended(handle, 0);
     // each goes out on a thread of its own: the order between them is not promised
     assert!(actions.iter().any(|a| matches!(a, NmAction::Deactivate { active } if active == "/A/new")), "{actions:?}");
     assert!(actions.iter().any(|a| matches!(a, NmAction::BlockAutoconnect { connection } if connection == "/C/2")), "{actions:?}");
