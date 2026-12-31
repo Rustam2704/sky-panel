@@ -268,6 +268,18 @@ fn wait_for(menu: &Menu, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot 
     }
 }
 
+/// Wait until the worker has handled every event sent before this call, with the menu open or closed. The events of a subscription
+/// reach the worker in the order they were sent (one channel, one forwarding thread), and the worker publishes after what it has
+/// handled: with this last one, a code to be shown, in a snapshot, the earlier ones are behind. The code is gone again on return; a
+/// question that was open before is replaced by it.
+fn wait_events_handled(fake: &Fake, menu: &Menu) {
+    const MARKER: BtPrompt = BtPrompt::Passkey(999_999);
+    fake.send(BtEvent::Prompt(MARKER, None));
+    wait_for(menu, |s| s.prompt == Some(MARKER));
+    fake.send(BtEvent::PromptGone);
+    wait_for(menu, |s| s.prompt.is_none());
+}
+
 fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
     let (actions, waited) = fake.acted.wait_timeout_while(fake.actions.lock().unwrap(), LIMIT, |actions| actions.len() < count).unwrap();
     drop(actions);
@@ -477,15 +489,16 @@ fn no_service_offers_to_start_it_and_a_closed_menu_does_not_read() {
     for _ in 0..10 {
         fake.send(BtEvent::Changed);
     }
-    thread::sleep(Duration::from_millis(40));
+    wait_events_handled(&fake, &handle);
     assert_eq!(fake.reads(), 0, "closed: BlueZ's signals are only remembered");
     handle.set_visible(true);
     fake.wait_reads_above(0);
     assert_eq!(fake.reads(), 1);
-    assert!(!handle.snapshot().available);
     *fake.fail.lock().unwrap() = Some((|a| *a == BtAction::StartService, "sudo: a password is required".to_string()));
     handle.command(BtCommand::StartService);
-    wait_for(&handle, |s| s.status == BtStatus::RunStart);
+    // the answer to the command is handled after the opening's read: this snapshot shows what was read, not the empty one of the start
+    let read = wait_for(&handle, |s| s.status == BtStatus::RunStart);
+    assert!(!read.available);
     *fake.fail.lock().unwrap() = None;
     handle.command(BtCommand::StartService);
     wait_for(&handle, |s| s.status == BtStatus::Waiting);
