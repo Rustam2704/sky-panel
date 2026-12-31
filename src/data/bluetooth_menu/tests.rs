@@ -391,6 +391,20 @@ fn an_older_subscription_does_not_give_the_newest_an_agent() {
     assert!(fake.actions().is_empty());
 }
 
+/// A question belongs to the pairing that was started, and that pairing goes on through the connection of an older subscription when the
+/// newest one is already there: it is shown, and the answer reaches it.
+#[test]
+fn a_question_that_comes_through_an_ended_subscription_is_shown_and_answered() {
+    let (_fake, menu, first, _second) = open_with_a_second_subscription();
+    let (reply, replied) = mpsc::channel();
+    let question = BtEvent::Prompt(BtPrompt::Confirm(123_456), Some(Box::new(move |answer| { let _ = reply.send(answer); })));
+    first.events.send(question).unwrap();
+    wait_for(&menu, |snapshot| snapshot.prompt == Some(BtPrompt::Confirm(123_456)));
+    menu.command(BtCommand::Reply { accepted: true, text: String::new() });
+    assert_eq!(replied.recv_timeout(LIMIT), Ok(Answer::Accept(String::new())));
+    wait_for(&menu, |snapshot| snapshot.prompt.is_none());
+}
+
 #[test]
 fn bluetooth_power_wish_ends_after_result_and_following_read() {
     let mut data = fixture();

@@ -476,6 +476,8 @@ impl Worker {
                 // an older or an ended subscription says of its agent is not about that pairing
                 if number == self.subscription && self.subscriber_active { self.agent = registered; }
             }
+            // a question, and its end, is taken from any subscription: it is asked by the agent on the connection its pairing was started
+            // through, which may be an older one's; dropped by the number, it would stay without an answer and the pairing would fail
             Message::Event(_, BtEvent::Prompt(prompt, reply)) => {
                 // `show_prompt`: a question still open is told it was replaced
                 self.answer(Answer::Replaced);
