@@ -541,3 +541,73 @@ fn a_server_that_keeps_closing_is_asked_again() {
     assert!(stopping.elapsed() < Duration::from_millis(500), "stop waited for the pause: {:?}", stopping.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One request of a client of the native protocol, read whole: its command and its tag. A packet is five big-endian numbers, the
+/// length of the payload first, and the payload, tagged values of which the first two are numbers (`L`): the command and the tag.
+fn request(client: &mut std::os::unix::net::UnixStream) -> (u32, u32) {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    client.read_exact(&mut head).expect("the head of a request");
+    let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four bytes"));
+    let mut body = vec![0u8; number(&head[..4]) as usize];
+    client.read_exact(&mut body).expect("the body of a request");
+    assert_eq!((body[0], body[5]), (b'L', b'L'), "a request begins with two numbers");
+    (number(&body[1..5]), number(&body[6..10]))
+}
+
+/// The server's answer to the request with this tag: one number.
+fn reply(client: &mut std::os::unix::net::UnixStream, tag: u32, value: u32) {
+    use std::io::Write;
+    const REPLY: u32 = 2;
+    let mut packet: Vec<u8> = [15, u32::MAX, 0, 0, 0].into_iter().flat_map(u32::to_be_bytes).collect();
+    for number in [REPLY, tag, value] {
+        packet.push(b'L');
+        packet.extend(number.to_be_bytes());
+    }
+    client.write_all(&packet).expect("a reply");
+}
+
+// A-4: a connection that is taken in and dropped before it has answered anything is a failed attempt like any other: the next one waits
+#[test]
+fn a_server_that_drops_every_client_it_took_in_is_asked_after_a_pause() {
+    const AUTH: u32 = 8;
+    const SET_CLIENT_NAME: u32 = 9;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = PathBuf::from(format!("/tmp/skp-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pulse")).expect("dir");
+    let socket = dir.join("pulse/native");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let turns = pulse::SETTLE_TRIES + 2;
+    let (tx, dropped) = mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..turns {
+            let (mut client, _) = listener.accept().expect("a client");
+            let (command, tag) = request(&mut client);
+            assert_eq!(command, AUTH);
+            reply(&mut client, tag, 35); // the version of the protocol
+            let (command, tag) = request(&mut client);
+            assert_eq!(command, SET_CLIENT_NAME);
+            reply(&mut client, tag, 0); // the client's number
+            // the worker asks only a connection it has seen ready: from here on its end is a loss and not a refusal
+            request(&mut client);
+            let _ = tx.send(Instant::now());
+        }
+    });
+    let start = Instant::now();
+    let (h, rx) = worker(Config {
+        server: Some(format!("unix:{}", socket.display())),
+        sink: "t1".into(),
+        source: "t1.monitor".into(),
+        env: vec![("XDG_RUNTIME_DIR".into(), dir.display().to_string())],
+    });
+    expect(&rx, "unavailable", 5, |s| !s.available);
+    let mut last = start;
+    for _ in 0..turns {
+        last = dropped.recv_timeout(HANG_GUARD).expect("the next connection");
+    }
+    let took = last.duration_since(start);
+    h.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(took >= pulse::SETTLE_GAP * pulse::SETTLE_TRIES, "{turns} connections within {took:?}");
+}

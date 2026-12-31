@@ -16,8 +16,10 @@
 //!
 //! * No `pactl` child, no 3 s query timeout (a server that does not answer leaves the last picture; its death is an event).
 //! * Loss: the context state callback (`Failed` / `Terminated`) is the event. The picture changes to "unavailable" at once (the
-//!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once. While the socket file exists
-//!   a failed attempt is repeated: [`SETTLE_TRIES`] short pauses, then doubling ones up to [`RETRY_MAX`]. The socket may be held
+//!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once if the connection has served,
+//!   that is, its first round of answers was published. A connection lost before that is a failed attempt like one that never
+//!   became ready: a server that takes the panel in and drops it every time is not asked without a pause. While the socket file
+//!   exists a failed attempt is repeated: [`SETTLE_TRIES`] short pauses, then doubling ones up to [`RETRY_MAX`]. The socket may be held
 //!   by socket activation (`pipewire-pulse.socket`): it stays as it is when the service restarts, and the connection itself is what
 //!   starts the server. Without a socket file the worker sleeps on an inotify watch of its directory until the file appears.
 //!   A server address that is not a `unix:` path (nothing to watch) is retried every [`BLIND_RETRY`], the original's period.
@@ -718,7 +720,8 @@ impl Publisher<'_> {
 
 enum Outcome {
     Stop,
-    Lost,
+    /// The connection ended; `served` = it had answered a whole round and the state was published.
+    Lost { served: bool },
 }
 
 fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool, connected: &MuteLink) {
@@ -731,24 +734,24 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
     let mut out = Publisher { emit, last: None };
     let mut id = 0u64;
     let mut devices = 0u64;
-    // failed attempts of the current series: over at a connection and at what the watch reports (a new socket file, a directory gone)
+    // failed attempts of the current series: over at a connection that has served and at what the watch reports (a new socket file, a
+    // directory gone)
     let mut tries = 0u32;
     while !stop.load(Ordering::SeqCst) {
         // watch BEFORE the attempt: a socket created between a failed attempt and the sleep still wakes it
         let watcher = path.as_deref().and_then(|p| Watcher::new(p).ok());
         id += 1;
-        match Conn::open(cfg, id, tx, rx) {
+        let served = match Conn::open(cfg, id, tx, rx) {
             Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop, connected, &mut machine, &env, owned) {
                 Outcome::Stop => break,
-                Outcome::Lost => {
+                Outcome::Lost { served } => {
                     // before the queue is emptied: a press either saw the connection and is in the queue, or saw that it is gone
                     connected.set_live(false);
                     // what was asked of the lost connection gets no answer from the next one: nobody waits for the server to come back
                     // (a stop is in `stop` too)
                     while rx.try_recv().is_ok() {}
                     log::warn("pulse-lost", &[]);
-                    out.publish(AudioState::unavailable());
-                    tries = 0;
+                    served
                 }
             },
             Err(OpenError::Stopped) => break,
@@ -756,24 +759,29 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
                 if out.last != Some(AudioState::unavailable()) {
                     log::warn("pulse-unavailable", &[("error", &why)]);
                 }
-                out.publish(AudioState::unavailable());
-                // a socket file that is there: ask again after a growing pause, which a new socket file or the handle cuts short
-                if path.as_deref().is_some_and(Path::exists) {
-                    tries = tries.saturating_add(1);
-                    let gap = retry_gap(tries);
-                    match &watcher {
-                        Some(w) => if w.wait(wake, Some(gap)) { tries = 0 },
-                        None => sleep(wake, Some(gap)),
-                    }
-                    continue;
-                }
-                match &watcher {
-                    Some(w) => { w.wait(wake, None); }
-                    None => sleep(wake, Some(BLIND_RETRY)),
-                }
-                tries = 0;
+                false
             }
+        };
+        out.publish(AudioState::unavailable());
+        if served {
+            tries = 0;
+            continue;
         }
+        // a socket file that is there: ask again after a growing pause, which a new socket file or the handle cuts short
+        if path.as_deref().is_some_and(Path::exists) {
+            tries = tries.saturating_add(1);
+            let gap = retry_gap(tries);
+            match &watcher {
+                Some(w) => if w.wait(wake, Some(gap)) { tries = 0 },
+                None => sleep(wake, Some(gap)),
+            }
+            continue;
+        }
+        match &watcher {
+            Some(w) => { w.wait(wake, None); }
+            None => sleep(wake, Some(BLIND_RETRY)),
+        }
+        tries = 0;
     }
     connected.set_live(false);
     connected.set(false);
@@ -790,6 +798,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
     *devices += 1;
     let mut sched = Scheduler::default();
     let mut round = Round::default();
+    let mut served = false;
     // `self.refresh()` at construction: the initial state, including a recording that began before the panel
     if sched.refresh() {
         conn.query();
@@ -818,7 +827,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
             Msg::Stop => return Outcome::Stop,
             Msg::Ctx(g) if g == id => {
                 if matches!(conn.state(), State::Failed | State::Terminated) {
-                    return Outcome::Lost;
+                    return Outcome::Lost { served };
                 }
             }
             Msg::Event(g, set_changed) if g == id => {
@@ -853,6 +862,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
                     state.devices = *devices;
                     state.connection = id;
                     out.publish(state);
+                    served = true;
                     if sched.done() {
                         conn.query();
                     }
