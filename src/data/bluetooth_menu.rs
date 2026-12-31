@@ -224,7 +224,8 @@ impl BtHandle {
 
     /// Start the model on its own thread, which makes the bus connection first thing: the caller (the Wayland thread) never waits
     /// for a socket or a handshake. Until the bus is there the snapshot is the empty one and commands wait in the queue; a
-    /// connection that fails is logged, the thread ends and [`Self::is_gone`] tells the owner it may start another handle.
+    /// connection that fails is logged, the owner is woken, the thread ends and [`Self::is_gone`] tells the owner it may start
+    /// another handle.
     pub fn connecting(connect: impl FnOnce() -> Result<Arc<dyn BtBus>, String> + Send + 'static, wake: Box<dyn Fn() + Send>) -> BtHandle {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(BtSnapshot::default()));
@@ -235,6 +236,7 @@ impl BtHandle {
             Err(error) => {
                 crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
                 worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                wake();
             }
         });
         BtHandle { tx, latest, gone }

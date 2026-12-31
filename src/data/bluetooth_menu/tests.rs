@@ -215,6 +215,13 @@ impl Published {
             published.more.notify_all();
         }
     }
+    /// Wait until the model has woken its owner `n` times.
+    #[track_caller]
+    fn wait_woken(&self, n: usize) {
+        let (count, waited) = self.more.wait_timeout_while(self.count.lock().unwrap(), LIMIT, |count| *count < n).unwrap();
+        drop(count);
+        assert!(!waited.timed_out(), "the model did not wake its owner");
+    }
 }
 
 /// The handle of the model with the event of its snapshots.
@@ -555,7 +562,7 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
 }
 
 /// The model's thread makes the bus connection: creating the handle does not wait for it, the model starts once it is made, and a
-/// connection that fails ends the thread and says so.
+/// connection that fails ends the thread, says so and wakes the owner to look.
 #[test]
 fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
     let (release, gate) = mpsc::channel::<()>();
@@ -577,10 +584,8 @@ fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
     release.send(()).unwrap();
     wait_for(&handle, |s| s.available);
 
-    let failed = BtHandle::connecting(|| Err("no system bus".to_string()), Box::new(|| {}));
-    for _ in 0..200 {
-        if failed.is_gone() { return; }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("the handle did not report that it is gone");
+    let published = Arc::new(Published::default());
+    let failed = BtHandle::connecting(|| Err("no system bus".to_string()), Box::new(published.wake()));
+    published.wait_woken(1);
+    assert!(failed.is_gone(), "the owner is woken when the handle already says that it is gone");
 }
