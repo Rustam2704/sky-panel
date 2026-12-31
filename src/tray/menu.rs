@@ -218,7 +218,7 @@ pub enum Pick {
     Back,
 }
 
-/// The state of an open menu list: the layout, where in it we are, which row the pointer is over.
+/// The state of an open menu list: the layout, where in it we are, where the pointer is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuView {
     root: MenuItem,
@@ -229,7 +229,8 @@ pub struct MenuView {
     rows: Vec<Row>,
     /// Elided labels for the current rows and logical width.
     labels: Option<(u64, Vec<Option<String>>)>,
-    hover: Option<usize>,
+    /// where the pointer is, logical px of the window; `None` while it is away or drags the list
+    pointer: Option<(f64, f64)>,
     /// the greatest height of the window; rows below it are scrolled to
     limit: Option<u32>,
     scroll: f64,
@@ -237,7 +238,7 @@ pub struct MenuView {
 
 impl MenuView {
     pub fn new(root: MenuItem) -> MenuView {
-        let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, hover: None, limit: None, scroll: 0.0 };
+        let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, pointer: None, limit: None, scroll: 0.0 };
         view.rebuild_rows();
         view
     }
@@ -281,16 +282,13 @@ impl MenuView {
             self.leave();
         }
         self.rebuild_rows();
-        // the rows are others: the light stays only on one that can be lit
-        self.set_hover(self.hover);
     }
 
-    /// Out of the submenu, by its Back row or because it is gone: the list above starts from its top, and the scroll and the lit row of the
-    /// submenu end with it. The caller rebuilds the rows.
+    /// Out of the submenu, by its Back row or because it is gone: the list above starts from its top, and the scroll of the submenu ends
+    /// with it. The caller rebuilds the rows.
     fn leave(&mut self) {
         self.stack.pop();
         self.scroll = 0.0;
-        self.hover = None;
     }
 
     fn rebuild_rows(&mut self) {
@@ -406,19 +404,22 @@ impl MenuView {
         Self::row_boxes(rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
     }
 
+    /// The lit row: the one a press at the pointer's place takes, when it can be lit. It is worked out from that place whenever it is
+    /// asked for, so no change of the rows, of the scroll or of the limit leaves the light on another row.
     pub fn hover(&self) -> Option<usize> {
-        self.hover
+        let (_, y) = self.pointer?;
+        self.row_at(y).filter(|i| match &self.rows[*i] {
+            Row::Item(m) => m.enabled,
+            Row::Back(_) => true,
+            Row::Separator => false,
+        })
     }
 
-    /// Returns true when the highlighted row changed.
-    pub fn set_hover(&mut self, hover: Option<usize>) -> bool {
-        let rows = self.rows();
-        let hover = hover.filter(|i| matches!(rows.get(*i), Some(Row::Item(m)) if m.enabled) || matches!(rows.get(*i), Some(Row::Back(_))));
-        if self.hover == hover {
-            return false;
-        }
-        self.hover = hover;
-        true
+    /// The pointer is at `at` of the window, or over no row of it (`None`: it left, or it drags the list). True when the lit row changed.
+    pub fn point_at(&mut self, at: Option<(f64, f64)>) -> bool {
+        let before = self.hover();
+        self.pointer = at;
+        self.hover() != before
     }
 
     /// Activate row `i` (a tap / click on it).
@@ -434,7 +435,6 @@ impl MenuView {
                 let id = m.id;
                 self.stack.push(id);
                 self.scroll = 0.0;
-                self.hover = None;
                 self.rebuild_rows();
                 Pick::Enter(id)
             }
@@ -625,11 +625,12 @@ impl MenuView {
         let light = (look.light.0, look.light.1, look.light.2);
         let ink = (look.text.0, look.text.1, look.text.2);
         let inner_w = size.0 - 2.0 * PAD;
+        let lit = self.hover();
         if rows.is_empty() {
             return;
         }
         for (i, (row, (top, h))) in rows.iter().zip(boxes).enumerate() {
-            let hovered = self.hover == Some(i);
+            let hovered = lit == Some(i);
             match row {
                 Row::Separator => {
                     fill_rect(pm, d(PAD + 2.0), d(top + (h - 1.0) / 2.0).round(), d(inner_w - 4.0), (dpr).round().max(1.0), (look.border.0, look.border.1, look.border.2), 1.0);
@@ -841,6 +842,12 @@ mod tests {
         assert_eq!(kinds, ["Open", "-", "More", "Quit"]);
     }
 
+    /// The middle of row `i`, where the window shows it.
+    fn over(v: &MenuView, i: usize) -> Option<(f64, f64)> {
+        let (top, h) = MenuView::row_boxes(v.rows())[i];
+        Some((20.0, top + h / 2.0 - v.scroll()))
+    }
+
     fn long(n: i32) -> MenuItem {
         let mut m = sample();
         m.children = (1..=n).map(|id| leaf(id, &format!("Entry {id}"))).collect();
@@ -875,7 +882,7 @@ mod tests {
             let mut v = MenuView::new(long(30));
             v.set_limit(384);
             v.scroll_by(steps);
-            v.set_hover(Some(hover));
+            v.point_at(over(&v, hover));
             let mut pm = Pixmap::new(260, 384).expect("pixmap");
             v.paint(&mut pm, 1.0, (260.0, 384.0), &look, None);
             pm
@@ -911,10 +918,10 @@ mod tests {
         m.children[1].enabled = false;
         let mut v = MenuView::new(m);
         assert_eq!(v.pick(0), Pick::Nothing, "disabled");
-        assert!(!v.set_hover(Some(0)), "a disabled row does not light");
-        assert!(v.set_hover(Some(2)));
-        assert!(!v.set_hover(Some(2)));
-        assert!(v.set_hover(None));
+        assert!(!v.point_at(over(&v, 0)), "a disabled row does not light");
+        assert!(v.point_at(over(&v, 2)));
+        assert!(!v.point_at(over(&v, 2)));
+        assert!(v.point_at(None));
     }
 
     #[test]
@@ -948,16 +955,53 @@ mod tests {
     #[test]
     fn a_row_that_cannot_be_lit_loses_the_light_when_the_menu_changes_under_it() {
         let menu = |children: Vec<MenuItem>| MenuItem { id: 0, enabled: true, visible: true, children, ..MenuItem::default() };
-        let lit_after = |children: Vec<MenuItem>| {
+        let lit_at = |y: f64, children: Vec<MenuItem>| {
             let mut v = MenuView::new(menu(vec![leaf(1, "a"), leaf(2, "b"), leaf(3, "c")]));
-            assert!(v.set_hover(Some(2)));
+            assert!(v.point_at(Some((20.0, y))));
+            assert_eq!(v.hover(), Some(2));
             v.apply(0, menu(children));
             v.hover()
         };
+        let lit_after = |children: Vec<MenuItem>| lit_at(100.0, children);
         assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), MenuItem { enabled: false, ..leaf(3, "c") }]), None, "disabled now");
-        assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), sep(4), leaf(3, "c")]), None, "a separator now");
+        assert_eq!(lit_at(80.0, vec![leaf(1, "a"), leaf(2, "b"), sep(4), leaf(3, "c")]), None, "a separator now");
+        assert_eq!(lit_after(vec![leaf(1, "a"), sep(4), leaf(2, "b"), leaf(3, "c")]), Some(3), "the row a press takes, not the one that has its number now");
+        assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), sep(4), leaf(3, "c")]), Some(3), "the entry stands lower and is under the pointer still");
         assert_eq!(lit_after(vec![leaf(1, "a")]), None, "no such row now");
         assert_eq!(lit_after(vec![leaf(1, "a"), leaf(2, "b"), leaf(3, "renamed")]), Some(2), "still an entry");
+    }
+
+    #[test]
+    fn the_lit_row_is_the_one_under_the_pointer_after_every_change_of_the_list() {
+        let mut v = MenuView::new(long(30));
+        v.set_limit(384);
+        assert!(v.point_at(Some((20.0, 100.0))));
+        assert_eq!(v.hover(), Some(2));
+        assert!(v.scroll_to(72.0));
+        assert_eq!(v.hover(), Some(4), "the list moved under the pointer");
+        v.apply(0, long(11));
+        assert_eq!((v.scroll(), v.hover()), (22.0, Some(3)), "a shorter list ends at the bottom of the window");
+        v.set_limit(500);
+        assert_eq!((v.scroll(), v.hover()), (0.0, Some(2)), "a higher window shows it whole");
+        assert!(v.point_at(None));
+        v.apply(0, long(30));
+        assert_eq!(v.hover(), None, "no pointer, no light");
+
+        // into a submenu and out of it: Open, a separator, More, Quit; then Back, Inner A, Inner B
+        let mut v = MenuView::new(sample());
+        assert!(v.point_at(Some((20.0, 70.0))));
+        assert_eq!((v.hover(), v.pick(2)), (Some(2), Pick::Enter(10)));
+        assert_eq!(v.hover(), Some(1));
+        assert_eq!((v.pick(0), v.hover()), (Pick::Back, Some(2)));
+
+        // out of a submenu that could not be read
+        let later = MenuItem { submenu: true, ..leaf(10, "Later") };
+        let mut v = MenuView::new(MenuItem { children: vec![leaf(2, "Open"), later], ..sample() });
+        assert!(v.point_at(Some((20.0, 60.0))));
+        assert_eq!((v.pick(1), v.hover()), (Pick::Enter(10), None), "below the Back row there is nothing");
+        v.awaits(10, 7);
+        assert!(v.read_failed(10, Some(7)));
+        assert_eq!(v.hover(), Some(1));
     }
 
     #[test]
@@ -969,7 +1013,8 @@ mod tests {
             let mut v = MenuView::new(root(Some(sub(rows(200)))));
             v.set_limit(384);
             assert_eq!(v.pick(0), Pick::Enter(100));
-            assert!(v.scroll_by(-5.0) && v.set_hover(Some(7)));
+            assert!(v.scroll_by(-5.0) && v.point_at(over(&v, 7)));
+            assert_eq!(v.hover(), Some(7));
             v
         };
         let mut back = scrolled_in_the_submenu();
@@ -977,7 +1022,7 @@ mod tests {
         let mut gone = scrolled_in_the_submenu();
         gone.apply(0, root(None));
         assert_eq!((gone.depth(), gone.scroll(), gone.hover()), (back.depth(), back.scroll(), back.hover()));
-        assert_eq!((gone.depth(), gone.scroll(), gone.hover()), (0, 0.0, None));
+        assert_eq!((gone.depth(), gone.scroll(), gone.hover()), (0, 0.0, Some(2)), "the light is on the row the pointer rests on now");
 
         // the submenu is still there: the list stays where the person scrolled it
         let mut kept = scrolled_in_the_submenu();
@@ -990,9 +1035,9 @@ mod tests {
     fn hovering_keeps_the_same_rows() {
         let mut v = MenuView::new(sample());
         let rows = v.rows().as_ptr();
-        assert!(v.set_hover(Some(0)));
+        assert!(v.point_at(over(&v, 0)));
         assert_eq!(v.rows().as_ptr(), rows);
-        assert!(v.set_hover(None));
+        assert!(v.point_at(None));
         assert_eq!(v.rows().as_ptr(), rows);
     }
 
@@ -1044,7 +1089,7 @@ mod tests {
         v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
         let cached_label = v.labels.as_ref().map(|(_, labels)| labels[0].as_ref().map(|s| s.as_ptr()));
         let plain: Vec<u8> = pm.data().to_vec();
-        v.set_hover(Some(0));
+        v.point_at(over(&v, 0));
         v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
         assert_eq!(v.labels.as_ref().map(|(_, labels)| labels[0].as_ref().map(|s| s.as_ptr())), cached_label);
         assert_ne!(plain, pm.data(), "the hovered row is lit");

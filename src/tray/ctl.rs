@@ -1056,29 +1056,26 @@ impl TrayCtl {
                 if let Ev::Motion(_) = ev
                     && let Some((want,began)) = m.drag.as_mut().and_then(|drag| drag.moved_to(pos.1)) {
                     if began { m.held.cancel(); }
-                    let hover_changed = m.view.set_hover(None);
-                    if m.view.scroll_to(want) || hover_changed { self.draw_menu(env); }
+                    let light_changed = m.view.point_at(None);
+                    if m.view.scroll_to(want) || light_changed { self.draw_menu(env); }
                     return Outcome::default();
                 }
-                let row = m.view.row_at(pos.1);
-                if m.view.set_hover(row) {
+                if m.view.point_at(Some(pos)) {
                     self.draw_menu(env);
                 }
             }
             Ev::Leave => {
                 m.drag = None;
-                if m.view.set_hover(None) {
+                if m.view.point_at(None) {
                     self.draw_menu(env);
                 }
             }
             Ev::Cancel => { m.drag = None; m.held.cancel(); }
             Ev::Wheel { steps, pos } => {
-                if m.view.scroll_by(steps) {
-                    m.held.cancel();
-                    let row = m.view.row_at(pos.1);
-                    m.view.set_hover(row);
-                    self.draw_menu(env);
-                }
+                let light_changed = m.view.point_at(Some(pos));
+                let moved = m.view.scroll_by(steps);
+                if moved { m.held.cancel(); }
+                if moved || light_changed { self.draw_menu(env); }
             }
             Ev::WheelX { .. } => {}
             Ev::Button { button, down: true, pos } => {
