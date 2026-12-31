@@ -232,10 +232,6 @@ impl Content for KeysWindow {
         let max = max_offset(content_height, body.h);
         self.offset = self.offset.clamp(0.0, max);
         self.offset = g.wheel_scroll(body, content_height, self.offset);
-        if let Some(Ev::Scroll { dy, smooth: true, .. }) = g.ev && g.hit(body) {
-            self.offset = (self.offset + dy * 10.0).clamp(0.0, max);
-            g.consume();
-        }
         let look = ScrollLook::sky(g.pal);
         let bar = look.track(body);
         self.offset = g.scrollbar_input(id_of("keys.scroll"), bar, content_height, body.h, self.offset, &look);
