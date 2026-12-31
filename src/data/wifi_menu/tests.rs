@@ -1194,7 +1194,7 @@ fn a_closed_menu_does_not_read_network_manager() {
     for _ in 0..20 {
         fake.change(fixture());
     }
-    std::thread::sleep(Duration::from_millis(60));
+    settled(&fake, &handle);
     assert_eq!(reads(), at_start, "signals while closed are only remembered");
     let mut raw = fixture();
     raw.devices[0].aps.retain(|a| a.path != "/AP/3");
@@ -1454,7 +1454,7 @@ fn an_open_network_has_no_key_line() {
     handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
     handle.command(WifiCommand::RequestScan);
     wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::None));
-    std::thread::sleep(Duration::from_millis(100));
+    settled(&fake, &handle);
     assert!(fake.secrets_asked.lock().unwrap().is_empty());
 }
 
@@ -1470,7 +1470,7 @@ fn a_refused_key_removes_the_line() {
         handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
         wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::None));
         fake.change(connected_alpha());
-        std::thread::sleep(Duration::from_millis(100));
+        settled(&fake, &handle);
         assert_eq!(alpha(&handle.snapshot()).unwrap().saved_key, SavedKey::None);
         assert_eq!(fake.secrets_asked.lock().unwrap().len(), 1);
     }
@@ -1531,9 +1531,15 @@ fn gamma_key(handle: &Menu) -> WifiRowKey {
     row_named(&wait_for(handle, |s| s.rows.iter().any(|r| r.name == "Gamma")), "Gamma").key.clone()
 }
 
-/// No further action reaches the fake in a short while (the menu does not retry by itself).
-fn assert_quiet(fake: &Fake, count: usize) {
-    std::thread::sleep(Duration::from_millis(100));
+/// Nothing more was asked (the menu does not retry by itself): every signal and message sent before this is handled, every call they
+/// started has reached the fake and its answer is handled.
+fn assert_quiet(fake: &Fake, menu: &Menu, count: usize) {
+    assert_quiet_holding(fake, menu, count, 0);
+}
+
+/// [`assert_quiet`] while the test keeps `held` calls unanswered.
+fn assert_quiet_holding(fake: &Fake, menu: &Menu, count: usize, held: usize) {
+    settled_holding(fake, menu, held);
     assert_eq!(fake.actions().len(), count, "{:?}", fake.actions());
 }
 
@@ -1555,7 +1561,7 @@ fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
     assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:check_key".into()));
     assert!(row_named(&s, "Gamma").saved_connection_path.is_none(), "the trial profile is gone");
     assert_eq!(status_line(&s), ("net.status.check_key", Some("Gamma".to_string())));
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
     // closed and reopened: the failure is still there (it is the connection's, not the menu's)
     handle.set_menu(MenuState::Closed);
     handle.set_menu(MenuState::Open);
@@ -1578,7 +1584,7 @@ fn a_new_network_that_connects_is_made_permanent() {
     let trial = trying(with_gamma(), "Gamma");
     fake.state(trial.clone(), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
     fake.state(connected(trial), 100, 90, 0);
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[1], NmAction::Persist { connection, replace: None } if connection == "/C/trial"), "{actions:?}");
@@ -1607,7 +1613,7 @@ fn a_new_key_for_a_saved_network_replaces_the_old_only_after_it_worked() {
             // the saved key had worked before (timestamp), the new one never has
             assert_eq!(row_named(&s, "Alpha").state, WifiState::Failed("status:check_key".into()));
             assert_eq!(row_named(&s, "Alpha").saved_connection_path.as_deref(), Some("/C/1"));
-            assert_quiet(&fake, 1);
+            assert_quiet(&fake, &handle, 1);
             assert!(matches!(&fake.actions()[0], NmAction::Rekey { .. }));
         }
     }
@@ -1645,7 +1651,7 @@ fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     // Beta's key has worked before: not a password question
     assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:failed".into()));
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
 }
 
 #[test]
@@ -1688,7 +1694,7 @@ fn a_command_for_a_network_that_vanished_says_so() {
     handle.command(WifiCommand::AddAndActivate { key, psk: "some-key-123".into() });
     let s = wait_for(&handle, |s| s.error.is_some());
     assert_eq!(status_line(&s), ("net.status.gone", Some("Gamma".to_string())));
-    assert_quiet(&fake, 0);
+    assert_quiet(&fake, &handle, 0);
 }
 
 fn snapshot_in(state: u32) -> WifiSnapshot {
@@ -1861,7 +1867,7 @@ fn a_psk_mismatch_ends_the_attempt_within_one_event() {
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:wrong_key".into()));
     assert_eq!(status_line(&s), ("net.status.wrong_key", Some("Gamma".to_string())));
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
     assert_eq!(row_named(&handle.snapshot(), "Gamma").state, WifiState::Failed("status:wrong_key".into()));
 }
 
@@ -1873,14 +1879,14 @@ fn an_sae_confirm_rejected_after_an_accepted_commit_is_the_password() {
     let handle = start_beta(&fake, Duration::from_secs(30));
     fake.wpa(WpaFact::State("authenticating".into()));
     fake.wpa(WpaFact::AuthStatus(0));
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
     fake.wpa(WpaFact::AuthStatus(1));
     fake.wpa(WpaFact::State("disconnected".into()));
     assert_refused(&fake, &handle);
     fake.fail(sae_beta(), 53);
     // the refusal is handled before the command that follows
     fake.wait_events_handled();
-    assert_quiet(&fake, 3);
+    assert_quiet(&fake, &handle, 3);
     let s = wait_for(&handle, |s| row_named(s, "Beta").state == WifiState::Failed("status:wrong_key".into()));
     // the user starts it again by hand: the old failure is no longer the news
     let key = row_named(&s, "Beta").key.clone();
@@ -1910,13 +1916,13 @@ fn what_is_not_a_refused_password_is_left_to_the_deadline() {
     // another interface's refusal is not this device's
     let event = fake.event();
     event.send(NmEvent::Wpa { ifname: "wlan9".into(), fact: WpaFact::PskMismatch }).unwrap();
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
     idle_beta(&fake, sae_beta());
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:failed".into()));
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
 }
 
 /// An SAE-looking sequence on a profile that is not SAE, and facts outside an activation, are not a refusal.
@@ -1939,7 +1945,7 @@ fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
     fake.wpa(WpaFact::AuthStatus(0));
     fake.wpa(WpaFact::AuthStatus(1));
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
     // PskMismatch before the activation: the first fact above was dropped; now it counts
     fake.wpa(WpaFact::PskMismatch);
     wait_actions(&fake, 2);
@@ -2001,7 +2007,7 @@ fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
     fake.wpa(WpaFact::SaePasswordMismatch);
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[1], NmAction::Deactivate { .. }), "{actions:?}");
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
     idle_beta(&fake, data);
     assert_eq!(row_named(&wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_)))), "Beta").state, WifiState::Failed("status:wrong_key".into()));
 }
@@ -2092,7 +2098,7 @@ fn an_attempt_does_not_adopt_an_activation_it_did_not_start() {
     std::thread::sleep(Duration::from_millis(100));
     fake.release();
     // the answer arrives after the foreign activation ended: it does not make it the attempt's
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
 }
 
 /// The attempt's own activation that reached "activated" before the answer of its call is the attempt's once the answer comes.
@@ -2106,8 +2112,7 @@ fn an_own_activation_that_ended_before_the_answer_is_settled_by_it() {
     let trial = trying(fixture(), "Alpha");
     fake.state(trial.clone(), 40, 30, 0);
     fake.state(connected(trial), 100, 90, 0);
-    std::thread::sleep(Duration::from_millis(100));
-    assert_quiet(&fake, 1);
+    assert_quiet_holding(&fake, &handle, 1, 1);
     fake.release();
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[1], NmAction::Persist { connection, replace: Some(old) } if connection == "/C/trial" && old == "/C/1"), "{actions:?}");
@@ -2129,7 +2134,7 @@ fn an_own_activation_that_failed_before_the_answer_is_the_attempts_failure() {
     fake.release();
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Alpha").state, WifiState::Failed("status:check_key".into()));
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
 }
 
 /// P454-1: a persisted trial never deletes the profile it is persisted as.
@@ -2153,7 +2158,8 @@ fn actions_reach_network_manager_in_the_order_they_were_issued() {
     handle.command(WifiCommand::Activate { key: alpha });
     // the loop is free (the second command is already the news), the second action waits behind the first
     wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && r.state == WifiState::Connecting));
-    assert_quiet(&fake, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(fake.actions().len(), 1, "{:?}", fake.actions());
     fake.release();
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[0], NmAction::Activate { connection, .. } if connection == "/C/2"), "{actions:?}");
@@ -2238,7 +2244,7 @@ fn another_network_that_succeeds_does_not_replace_the_one_a_key_was_tried_for() 
     beta.actives.push(NmActive { path: "/A/beta".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
     fake.state(beta.clone(), 40, 50, 0);
     fake.state(connected(beta), 100, 90, 0);
-    assert_quiet(&fake, 1);
+    assert_quiet(&fake, &handle, 1);
 }
 
 /// Disconnecting a network that is still connecting is the end of it: no "timed out" comes later and nothing more is sent.
@@ -2251,7 +2257,7 @@ fn a_disconnect_while_connecting_is_not_a_failure_later() {
     wait_actions(&fake, 2);
     idle_beta(&fake, sae_beta());
     std::thread::sleep(Duration::from_millis(700));
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
     let s = wait_for(&handle, |s| s.rows.len() == 3);
     assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
 }
@@ -2453,7 +2459,7 @@ fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {
     handle.command(WifiCommand::SetWireless(false));
     wait_actions(&fake, 2);
     std::thread::sleep(Duration::from_millis(700));
-    assert_quiet(&fake, 2);
+    assert_quiet(&fake, &handle, 2);
 }
 
 /// The executor's thread is gone: the command is not left "connecting" and the menu says why.
