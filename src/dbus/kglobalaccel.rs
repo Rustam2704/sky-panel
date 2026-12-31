@@ -587,7 +587,8 @@ fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, connect_short: fn(
             for () in changes {
                 match connect_short() {
                     Ok(conn) => apply(&conn, &process_env, &duty),
-                    // the registration of the worker applies the state when the bus is back
+                    // when the listener's own connection was lost too, its registration over the new one applies the state;
+                    // otherwise the wish waits for the next change of the duty, the next registration or the stop
                     Err(e) => log::warn("mute-keys-no-bus", &[("error", &e.to_string())]),
                 }
             }
@@ -1076,5 +1077,26 @@ mod tests {
             assert_keys_taken(&svc, b.action);
             assert!(wanted.lock().holding);
         }
+    }
+
+    // a return that failed is not forgotten: the record keeps it for the next change
+    #[test]
+    fn a_return_that_failed_once_is_done_at_the_next_change() {
+        let dir = crate::scratch::ScratchDir::new("keys-return-failed");
+        let env = env(&dir);
+        let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+        // one `Duty` for the whole life, as in the panel: a fresh one repairs what it finds before its first change
+        let life = duty(true);
+        apply(&svc, &env, &life);
+        assert_keys_taken(&svc, "taken");
+        svc.failing.borrow_mut().push("set_stock mute".into());
+        life.wanted.store(false, Ordering::SeqCst);
+        apply(&svc, &env, &life);
+        assert_eq!(svc.keys("kmix", "mute"), Vec::<i32>::new(), "the return of this key failed");
+        assert!(mute::load_keys_record(&env).unwrap().is_some(), "the record is kept");
+        apply(&svc, &env, &life);
+        assert_eq!(svc.keys("kmix", "mute"), [KEY_VOLUME_MUTE]);
+        assert_eq!(svc.keys("kmix", "mic_mute"), [A, B]);
+        assert_eq!(mute::load_keys_record(&env), Ok(None));
     }
 }
