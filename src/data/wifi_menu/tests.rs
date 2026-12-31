@@ -52,21 +52,32 @@ fn ended_wifi_subscriber_restarts_and_failed_restart_retries_at_next_open() {
     let handle = WifiHandle::new(fake.clone(), Box::new(published.wake()));
     handle.set_menu(MenuState::Open);
     published.wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
+    let named = |name: &str| {
+        let mut data = fixture();
+        data.devices[0].aps[2].ssid = name.into();
+        data
+    };
+    let shows = |snapshot: &WifiSnapshot, name: &str| snapshot.error.is_none() && snapshot.rows.iter().any(|row| row.ssid == name);
+    // the restart reads by itself: a network stored with no signal shows that this read is published, before the next change
+    *fake.data.lock().unwrap() = named("Restarted");
     fake.end_subscription();
+    published.wait_for(&handle, |snapshot| shows(snapshot, "Restarted"));
     assert_eq!(fake.wait_subscriptions(2), 2);
-    // a network of its own: the rows of before the signal do not pass for the answer to it
-    let mut heard = fixture();
-    heard.devices[0].aps[2].ssid = b"Heard".to_vec();
-    fake.change(heard);
-    published.wait_for(&handle, |snapshot| snapshot.error.is_none() && snapshot.rows.iter().any(|row| row.ssid == "Heard"));
+    // a network of its own: with the restart's read behind, only the signal of the second subscription brings it
+    fake.change(named("Heard"));
+    published.wait_for(&handle, |snapshot| shows(snapshot, "Heard"));
     fake.fail_next_subscription.store(true, Ordering::SeqCst);
     fake.end_subscription();
     let failed = published.wait_for(&handle, |snapshot| snapshot.nm_down);
     assert!(failed.rows.is_empty());
+    // the opening reads by itself too: again a network stored with no signal first, then one that only the signal brings
+    *fake.data.lock().unwrap() = named("Reopened");
     handle.set_menu(MenuState::Closed);
     handle.set_menu(MenuState::Open);
+    published.wait_for(&handle, |snapshot| shows(snapshot, "Reopened"));
     assert_eq!(fake.wait_subscriptions(4), 4);
-    published.wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+    fake.change(named("Heard again"));
+    published.wait_for(&handle, |snapshot| shows(snapshot, "Heard again"));
 }
 
 /// The event of the model's snapshots: the model calls its `wake` when a new one is there to be read.
