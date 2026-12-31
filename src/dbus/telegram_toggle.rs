@@ -32,6 +32,8 @@
 //!   window closed to the tray, it is the one candidate, and the click shows and hides it.
 //! - The click does not take a call, also when the call is Telegram's only window: it starts Telegram, which shows the main window. (The
 //!   exception is a person whose name itself reads as a title of the chats, as «Telegram» does.)
+//! - A canary build with the native title bar is titled `Telegram • …` (tdesktop `window/main_window.cpp`), which neither pattern
+//!   takes: its window is never a candidate, so the click only starts or raises Telegram.
 //!
 //! The run is one short thread with its own blocking session connection ([`spawn`]): the unique name the script reports to belongs to
 //! this run, as it belonged to the original's process. The wait for the report is the original's 4 s (`GLib.timeout_add_seconds(4,

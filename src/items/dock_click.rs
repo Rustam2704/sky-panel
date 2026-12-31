@@ -119,9 +119,11 @@ pub fn tray_item_of_launcher(
 /// No slot, or a slot whose row is gone: the instance's `startWithoutWindow`, else nothing, with or without Ctrl/Shift (`force_new`), and
 /// `selected` (`selectedSlot`) stays as it was. A slot with a row is selected (`:140`), whatever the click then asks for. Ctrl/Shift asks
 /// for a new instance of the row's application, on the Telegram indicator too. Unlike the original, a plain click on the Telegram
-/// indicator never goes to its row: Telegram's main window is kept out of the task list, so the rows are only its other windows (a call,
-/// the media viewer), and with a call open the click reached the call and never the chats (28.12.2026). Those windows are in the
-/// indicator's hover list. On any other instance a plain click goes to the windows of the row.
+/// indicator never goes to its row: where the KWin script `sky-windows` of the owner's desktop runs, Telegram's main window is kept
+/// out of the task list, so the rows are only its other windows (a call, the media viewer), and with a call open the click reached the
+/// call and never the chats (28.12.2026). On any other desktop the main window is a row too, and the plain click is right in both
+/// cases: it goes to the toggle, which chooses by title. The other windows are in the indicator's hover list. On any other instance a
+/// plain click goes to the windows of the row.
 pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, slot: Option<&Key>, force_new: bool, start_without_window: bool) -> Option<Request> {
     // `if (!slot) return` (:135); the original's last revision starts the instance's `startWithoutWindow` on that same line
     // first: `if (!slot) { if (startWithoutWindow) startWithoutWindow(); return }`
