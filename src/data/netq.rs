@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use super::nm::{Kind, LinkHandle, LinkState, wired_speed_text};
 use super::ping::{Num, Pinger, Probe, Summary, mono};
+use crate::log;
 use crate::settings::pyvalue::round_half_even;
 
 /// `INTERNET`
@@ -117,8 +118,11 @@ pub fn line(label: &str, s: Option<&Summary>) -> String {
     }
 }
 
-/// `route_from_text`: the gateway default route with the lowest metric of `/proc/net/route`: `(interface, gateway)`.
-pub fn route_from_text(text: &str) -> (Option<String>, Option<String>) {
+/// The default route, `(interface, gateway)`; both `None`: there is none.
+pub type Route = (Option<String>, Option<String>);
+
+/// `route_from_text`: the gateway default route with the lowest metric of `/proc/net/route`.
+pub fn route_from_text(text: &str) -> Route {
     let mut best: Option<(i64, String, String)> = None;
     for row in text.lines().skip(1) {
         let p: Vec<&str> = row.split_whitespace().collect();
@@ -281,8 +285,8 @@ pub fn speed_line(content: Option<&str>) -> String {
 
 /// The files the loop reads. In the panel the real ones ([`FsSources`]); the fixtures script them.
 pub trait Sources {
-    /// `default_route()`
-    fn route(&mut self) -> (Option<String>, Option<String>);
+    /// `default_route()`. A table that could not be read is an error, not a table without a default route (the original took it for one).
+    fn route(&mut self) -> std::io::Result<Route>;
     /// `counters(iface)`
     fn counters(&mut self, iface: &str) -> (i64, i64);
     /// content of `~/.cache/netq-speed.json`
@@ -325,11 +329,8 @@ impl FsSources {
 }
 
 impl Sources for FsSources {
-    fn route(&mut self) -> (Option<String>, Option<String>) {
-        match std::fs::read_to_string(self.proc_root.join("net/route")) {
-            Ok(text) => route_from_text(&text),
-            Err(_) => (None, None),
-        }
+    fn route(&mut self) -> std::io::Result<Route> {
+        std::fs::read_to_string(self.proc_root.join("net/route")).map(|text| route_from_text(&text))
     }
 
     fn counters(&mut self, iface: &str) -> (i64, i64) {
@@ -375,20 +376,28 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
         self.iface.as_deref()
     }
 
+    /// The route as it was just read: the probes are started anew where it moved or where one died, and it is the engine's route from now on.
+    fn follow(&mut self, (new_iface, new_gw): Route) {
+        // ping dies when there is no route yet (right after boot): start it again
+        if new_gw != self.gw || (new_gw.is_some() && !self.router.alive()) {
+            self.router.retarget(new_gw.as_deref(), 5, true);
+        }
+        if new_iface.is_none() != self.iface.is_none() || (new_iface.is_some() && !self.internet.alive()) {
+            self.internet.retarget(new_iface.as_ref().map(|_| INTERNET), 1, true);
+        }
+        self.iface = new_iface;
+        self.gw = new_gw;
+    }
+
     /// One pass at monotonic time `t0`.
     pub fn iterate(&mut self, t0: f64) -> Frame {
         if self.last_route_check.is_none_or(|last| t0 - last > 5.0) {
             self.last_route_check = Some(t0);
-            let (new_iface, new_gw) = self.io.route();
-            // ping dies when there is no route yet (right after boot): start it again
-            if new_gw != self.gw || (new_gw.is_some() && !self.router.alive()) {
-                self.router.retarget(new_gw.as_deref(), 5, true);
+            match self.io.route() {
+                Ok(route) => self.follow(route),
+                // nothing was learned about the route: it stays as it was last read, and so do the probes
+                Err(e) => log::warn("netq-route", &[("error", &e.to_string()), ("kept", self.iface.as_deref().unwrap_or("none"))]),
             }
-            if new_iface.is_none() != self.iface.is_none() || (new_iface.is_some() && !self.internet.alive()) {
-                self.internet.retarget(new_iface.as_ref().map(|_| INTERNET), 1, true);
-            }
-            self.iface = new_iface;
-            self.gw = new_gw;
         }
 
         self.link.refresh(self.iface.as_deref(), t0);
@@ -516,7 +525,7 @@ mod tests {
 
     // parity: D1-002, D1-059
     #[test]
-    fn the_speed_file_is_below_home_and_missing_files_are_empty_readings() {
+    fn the_speed_file_is_below_home_and_a_missing_file_is_no_reading() {
         let dir = crate::scratch::ScratchDir::new("netq-520");
         let env = |k: &str| match k {
             "HOME" => Some("/home/x".to_string()),
@@ -524,7 +533,8 @@ mod tests {
         };
         assert_eq!(speed_path(&env), PathBuf::from("/home/x/.cache/netq-speed.json"));
         let mut io = FsSources { proc_root: dir.join("nothing-here"), sys_root: dir.join("nothing-here"), speed: dir.join("none.json") };
-        assert_eq!((io.route(), io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), ((None, None), (0, 0), None, None));
+        assert_eq!(io.route().map_err(|e| e.kind()), Err(std::io::ErrorKind::NotFound));
+        assert_eq!((io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), ((0, 0), None, None));
     }
 
     #[test]

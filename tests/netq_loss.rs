@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sky_panel::data::netq::{Art, Engine, Frame, LinkSource, PingView, Sources, Tone, counters_from_text, route_from_text};
+use sky_panel::data::netq::{Art, Engine, Frame, LinkSource, PingView, Route, Sources, Tone, counters_from_text, route_from_text};
 use sky_panel::data::nm::{Link, LinkProbe, LinkState, NmBus, NmError, SignalSource, connect_with_timeout};
 use sky_panel::data::ping::{Pinger, Probe, Summary, Wire, mono};
 use sky_testbus::TestBus;
@@ -184,8 +184,8 @@ struct Files {
 }
 
 impl Sources for Files {
-    fn route(&mut self) -> (Option<String>, Option<String>) {
-        route_from_text(&self.route.borrow())
+    fn route(&mut self) -> std::io::Result<Route> {
+        Ok(route_from_text(&self.route.borrow()))
     }
     fn counters(&mut self, iface: &str) -> (i64, i64) {
         counters_from_text(&self.netdev.borrow(), iface)

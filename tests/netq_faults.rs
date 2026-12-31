@@ -1,0 +1,127 @@
+//! Faults of the measuring loop that the original `netqd` had too, so that no recorded example of it (`tests/netq_fixtures.rs`) can
+//! show them: a read of `/proc/net/route` or `/proc/net/dev` that fails.
+//!
+//! The real [`Engine`] on the real [`FsSources`], whose `/proc` is a folder of the test: a failed read is a file that is not there.
+//! The probes record what they are told and always have the same summary; the link is always the Wi-Fi one.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+
+use sky_panel::data::netq::{Engine, Frame, FsSources, LinkSource, PingView};
+use sky_panel::data::nm::{Kind, LinkState};
+use sky_panel::data::ping::{Num, Probe, Summary};
+
+/// One `retarget`: the target, the interval, `force`.
+type Told = (Option<String>, u32, bool);
+
+/// A probe that is alive, has good samples and records its `retarget`s.
+#[derive(Default)]
+struct Recorded(Vec<Told>);
+
+impl Probe for Recorded {
+    fn retarget(&mut self, target: Option<&str>, interval: u32, force: bool) {
+        self.0.push((target.map(str::to_string), interval, force));
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+    fn summary(&mut self, _now: f64) -> Option<Summary> {
+        Some(Summary { now: Some(Num::Float(25.0)), median: Some(Num::Float(24.0)), loss: 0, lost: 0, fresh: true, window: 10 })
+    }
+}
+
+struct WifiLink;
+
+impl LinkSource for WifiLink {
+    fn refresh(&mut self, _iface: Option<&str>, _now: f64) {}
+    fn state(&self) -> LinkState {
+        LinkState { kind: Some(Kind::Wifi), ssid: Some("Home".into()), ..LinkState::default() }
+    }
+}
+
+type Loop = Engine<Recorded, WifiLink, FsSources>;
+
+/// The engine and the `/proc` it reads.
+struct Bench {
+    engine: Loop,
+    proc_root: PathBuf,
+}
+
+const ROUTE_HEAD: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n";
+/// `192.168.1.1` and `192.168.5.1` as the kernel prints them
+const GW1: &str = "0101A8C0";
+const GW5: &str = "0105A8C0";
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("netq-faults-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("net")).expect("the test's /proc");
+        let io = FsSources { proc_root: root.clone(), sys_root: root.join("sys"), speed: root.join("speed.json") };
+        Bench { engine: Engine::new(Recorded::default(), Recorded::default(), WifiLink, io), proc_root: root }
+    }
+
+    /// `None`: the file cannot be read.
+    fn put(&self, file: &str, text: Option<&str>) {
+        let path = self.proc_root.join(file);
+        match text {
+            Some(text) => std::fs::write(path, text).expect("write"),
+            None => std::fs::remove_file(path).expect("remove"),
+        }
+    }
+
+    fn route(&self, iface: &str, gateway: &str) {
+        self.put("net/route", Some(&format!("{ROUTE_HEAD}{iface}\t00000000\t{gateway}\t0003\t0\t0\t600\t00000000\n")));
+    }
+
+    /// One pass, with what the router probe and the internet probe were told in it.
+    fn pass(&mut self, t: f64) -> (Frame, Vec<Told>, Vec<Told>) {
+        self.engine.router.0.clear();
+        self.engine.internet.0.clear();
+        let frame = self.engine.iterate(t);
+        (frame, self.engine.router.0.clone(), self.engine.internet.0.clone())
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.proc_root);
+    }
+}
+
+fn path(f: &Frame) -> (Option<&str>, Option<&str>) {
+    (f.iface.as_deref(), f.gateway.as_deref())
+}
+
+#[test]
+fn a_route_table_that_cannot_be_read_leaves_the_route_and_the_probes_as_they_are() {
+    let mut b = Bench::new("route");
+    b.route("wlan0", GW1);
+    let (f, _, _) = b.pass(1000.0);
+    assert_eq!((path(&f), f.verdict.as_str()), ((Some("wlan0"), Some("192.168.1.1")), "Connection is fine"));
+    b.pass(1003.0);
+
+    b.put("net/route", None);
+    let (f, router, internet) = b.pass(1006.0);
+    assert_eq!((router, internet), (vec![], vec![]), "the failed look tells the probes nothing");
+    assert_eq!((path(&f), f.verdict.as_str(), &f.ping), ((Some("wlan0"), Some("192.168.1.1")), "Connection is fine", &PingView::Reading(Some(25.0))));
+
+    // the next look is the next one of every 5 s, not a quicker one, and what it reads counts
+    b.route("wlan0", GW5);
+    let (f, router, _) = b.pass(1011.0);
+    assert_eq!((f.gateway.as_deref(), router), (Some("192.168.1.1"), vec![]), "no look before its time");
+    let (f, router, _) = b.pass(1012.0);
+    assert_eq!((f.gateway.as_deref(), router), (Some("192.168.5.1"), vec![(Some("192.168.5.1".to_string()), 5, true)]));
+}
+
+#[test]
+fn a_route_table_without_a_default_route_is_no_network() {
+    for (name, table) in [("empty", ""), ("head", ROUTE_HEAD)] {
+        let mut b = Bench::new(name);
+        b.route("wlan0", GW1);
+        b.pass(1000.0);
+        b.put("net/route", Some(table));
+        let (f, router, internet) = b.pass(1006.0);
+        assert_eq!((path(&f), f.verdict.as_str(), &f.ping), ((None, None), "No network connection", &PingView::Off), "{name}");
+        assert_eq!((router, internet), (vec![(None, 5, true)], vec![(None, 1, true)]), "{name}");
+    }
+}

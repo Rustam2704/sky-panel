@@ -14,7 +14,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::Value as J;
-use sky_panel::data::netq::{Art, Engine, LinkSource, NetColors, Sources, Tone, colour, counters_from_text, fmt, line, link_markup, rate, route_from_text};
+use sky_panel::data::netq::{Art, Engine, LinkSource, NetColors, Route, Sources, Tone, colour, counters_from_text, fmt, line, link_markup, rate, route_from_text};
 use sky_panel::data::nm::{Kind, Link, LinkProbe, LinkState, NmError, SignalSource, link_kind, split_fields, wired_speed_text, wireless_level};
 use sky_panel::data::ping::{Num, Probe, Samples, Summary};
 use sky_panel::items::ping::PingArt;
@@ -555,15 +555,15 @@ impl LinkSource for ScriptedLink {
 }
 
 struct ScriptedSources {
-    route: Rc<RefCell<(Option<String>, Option<String>)>>,
+    route: Rc<RefCell<Route>>,
     netdev: Rc<RefCell<String>>,
     speed: Rc<RefCell<Option<String>>>,
     wired: Rc<RefCell<Option<String>>>,
 }
 
 impl Sources for ScriptedSources {
-    fn route(&mut self) -> (Option<String>, Option<String>) {
-        self.route.borrow().clone()
+    fn route(&mut self) -> std::io::Result<Route> {
+        Ok(self.route.borrow().clone())
     }
     fn counters(&mut self, iface: &str) -> (i64, i64) {
         counters_from_text(&self.netdev.borrow(), iface)
