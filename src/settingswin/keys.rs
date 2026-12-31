@@ -349,10 +349,13 @@ mod tests {
         send(&mut window, &mut state, Key::Escape);
         assert_eq!(window.exit, Some(0));
         window.exit = None;
-        let endpoint = CloseEndpoint { tx, wake: Arc::new(Mutex::new(None)) };
+        // the waker does what the window's loop does on it: it lets the window look into the channel
+        let window = Arc::new(Mutex::new(window));
+        let woken = Arc::clone(&window);
+        let waker: wl::Waker = Arc::new(move || woken.lock().unwrap().woken());
+        let endpoint = CloseEndpoint { tx, wake: Arc::new(Mutex::new(Some(waker))) };
         endpoint.close();
-        window.woken();
-        assert_eq!(window.exit, Some(0));
+        assert_eq!(window.lock().unwrap().exit, Some(0), "Close did not wake the window after its word was in the channel");
     }
 
     #[test]
