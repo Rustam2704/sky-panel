@@ -7,8 +7,10 @@
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 scenario_prepare() {
     [[ ${TOOLTIP_LIVE_FAKE_CPU:-} == 1 ]] || return 0
-    mkdir -p "$PANEL_BENCH_DIR/fakeproc"; cp /proc/meminfo "$PANEL_BENCH_DIR/fakeproc/meminfo"
+    mkdir -p "$PANEL_BENCH_DIR/fakeproc/net"; cp /proc/meminfo "$PANEL_BENCH_DIR/fakeproc/meminfo"
     echo 'cpu  1000 0 0 1000 0 0 0 0 0 0' >"$PANEL_BENCH_DIR/fakeproc/stat"
+    # a route table with the header line alone: «no default route» without a warning
+    printf 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n' >"$PANEL_BENCH_DIR/fakeproc/net/route"
     export SKY_FAKE_PROC=$PANEL_BENCH_DIR/fakeproc
 }
 fake_cpu_writer() {   # $1 seconds at 30 % busy, then $1 seconds at 80 %; one write every 0.1 s
