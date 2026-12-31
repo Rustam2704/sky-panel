@@ -399,9 +399,9 @@ fn an_item_without_the_token_method_still_gets_every_action() {
     rig.item(&app.keys[0]);
     let key = app.keys[0].clone();
 
-    rig.host.act(&key, Action::Activate, 5, 6, Some("tok".into()));
-    rig.host.act(&key, Action::Secondary, 7, 8, Some("tok".into()));
-    rig.host.act(&key, Action::ContextMenu, 9, 10, Some("tok".into()));
+    rig.host.act(&key, Action::Activate, 5, 6, Some(1), Some("tok".into()));
+    rig.host.act(&key, Action::Secondary, 7, 8, None, Some("tok".into()));
+    rig.host.act(&key, Action::ContextMenu, 9, 10, None, Some("tok".into()));
     let got = wait_calls(&app.item_calls[0], "three actions after three failing tokens", |c| c.iter().filter(|l| !l.starts_with("Provide")).count() == 3);
     assert_eq!(got.iter().filter(|l| l.starts_with("ProvideXdgActivationToken tok")).count(), 3, "the token goes first each time: {got:?}");
     for want in ["Activate 5 6", "SecondaryActivate 7 8", "ContextMenu 9 10"] {
@@ -419,7 +419,7 @@ fn an_item_without_the_token_method_still_gets_every_action() {
     assert!(ev.contains(&"Event 2 clicked".to_string()), "{ev:?}");
     assert!(calls_of(&app.item_calls[0]).contains(&"ProvideXdgActivationToken tok2".to_string()));
     // no token (no xdg_activation): the action alone
-    rig.host.act(&key, Action::Activate, 1, 2, None);
+    rig.host.act(&key, Action::Activate, 1, 2, Some(2), None);
     wait_calls(&app.item_calls[0], "tokenless Activate", |c| c.contains(&"Activate 1 2".to_string()));
 }
 
@@ -461,17 +461,17 @@ fn a_failed_activate_is_reported_and_a_good_one_is_not() {
         w.registered(k);
         rig.item(k);
     }
-    rig.host.act(&app.keys[1], Action::Activate, 1, 1, Some("t".into()));
+    rig.host.act(&app.keys[1], Action::Activate, 1, 1, Some(1), Some("t".into()));
     wait_calls(&app.item_calls[1], "good Activate", |c| c.contains(&"Activate 1 1".to_string()));
     assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())), "a successful Activate is not a failure");
-    rig.host.act(&app.keys[0], Action::Activate, 11, 12, Some("t".into()));
-    let (key, x, y) = rig.wait("ActivateFailed", |e| match e {
-        HostEvent::ActivateFailed { key, x, y } => Some((key.clone(), *x, *y)),
+    rig.host.act(&app.keys[0], Action::Activate, 11, 12, Some(2), Some("t".into()));
+    let (key, x, y, click) = rig.wait("ActivateFailed", |e| match e {
+        HostEvent::ActivateFailed { key, x, y, click } => Some((key.clone(), *x, *y, *click)),
         _ => None,
     });
-    assert_eq!((key.as_str(), x, y), (app.keys[0].as_str(), 11, 12));
+    assert_eq!((key.as_str(), x, y, click), (app.keys[0].as_str(), 11, 12, 2), "the failure bears the number that went in with its act");
     // SecondaryActivate / ContextMenu are not watched: no failure event from them
-    rig.host.act(&app.keys[0], Action::Secondary, 1, 1, None);
+    rig.host.act(&app.keys[0], Action::Secondary, 1, 1, None, None);
     assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
 }
 
@@ -704,13 +704,13 @@ fn an_item_that_never_answers_delays_no_other_item_and_costs_no_thread() {
     }
     let held = lock.lock().unwrap();
     // Activate on the hung item blocks its connection for as long as the test holds the lock
-    rig.host.act(&hung.keys[0], Action::Activate, 1, 1, Some("t".into()));
+    rig.host.act(&hung.keys[0], Action::Activate, 1, 1, Some(1), Some("t".into()));
     wait_calls(&hung.item_calls[0], "the hung item received Activate", |c| c.contains(&"Activate 1 1".to_string()));
     let t0 = Instant::now();
     for _ in 0..100 {
         rig.host.scroll(&hung.keys[0], 120, "vertical");
     }
-    rig.host.act(&other.keys[0], Action::Activate, 3, 4, Some("t".into()));
+    rig.host.act(&other.keys[0], Action::Activate, 3, 4, Some(2), Some("t".into()));
     wait_calls(&other.item_calls[0], "the other item's Activate", |c| c.contains(&"Activate 3 4".to_string()));
     assert!(t0.elapsed() < Duration::from_millis(500), "the other item waited {:?} behind a hung one", t0.elapsed());
     assert_eq!(call_threads(), Vec::<String>::new(), "no thread per call");
@@ -739,7 +739,7 @@ fn a_bad_item_string_does_not_end_the_worker() {
     w.registered(&app.keys[0]);
     rig.item(&app.keys[0]);
     // and still answers clicks
-    rig.host.act(&app.keys[0], Action::Activate, 1, 2, None);
+    rig.host.act(&app.keys[0], Action::Activate, 1, 2, Some(1), None);
     wait_calls(&app.item_calls[0], "Activate after the bad items", |c| c.contains(&"Activate 1 2".to_string()));
 }
 
@@ -1116,7 +1116,7 @@ fn a_menu_asked_for_again_comes_and_is_refreshed_though_the_first_answer_never_c
 fn an_activate_that_is_not_answered_is_no_failed_activate() {
     let (_d, _w, item, rig) = scripted("mute-activate", &["Activate"]);
     rig.wait("the item", icon_of(&item.key, "first"));
-    rig.host.act(&item.key, Action::Activate, 1, 2, None);
+    rig.host.act(&item.key, Action::Activate, 1, 2, Some(1), None);
     item.got("Activate", 1);
     assert!(rig.never(3000, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
 }

@@ -176,8 +176,8 @@ pub enum HostEvent {
     /// `Activate(x, y)` was answered with an error: the stock tray then opens the item's context menu (`systemtray.cpp` `activate`, the
     /// `activateResult(false)` connection, "primarily for apps using libappindicator"). An `Activate` that is not answered at all is not
     /// one, unlike in the original: a program that shows a modal window inside `Activate` is silent by right, and the menu would come up
-    /// by itself 25 s after the click.
-    ActivateFailed { key: String, x: i32, y: i32 },
+    /// by itself 25 s after the click. `click` is the number that went in with [`Host::act`]: the failure is that click's and no other's.
+    ActivateFailed { key: String, x: i32, y: i32, click: u64 },
 }
 
 /// Where the worker hands its facts: in the panel a calloop channel sender, in tests a std channel.
@@ -492,8 +492,8 @@ enum Pending {
     Prop { key: String, prop: Prop },
     /// the `GetAll` of [`Host::refresh_items`]: not a part of the worker's refresh
     Reread(String),
-    /// `Activate(x, y)` of a click: an error reply is `activateResult(false)`
-    Activate { key: String, x: i32, y: i32 },
+    /// `Activate(x, y)` of a click: an error reply is `activateResult(false)`. `click`: the number of that click, told with the failure
+    Activate { key: String, x: i32, y: i32, click: u64 },
     /// `AboutToShow(parent)` of a menu fetch: any answer lets `GetLayout` follow
     AboutToShow { key: String, path: String, parent: i32, request: u64 },
     /// `GetLayout(parent, -1, [])`. `request`: the menu fetch it belongs to, `None` when an open menu is read again; `again`: the menu
@@ -1019,10 +1019,10 @@ impl Worker<'_> {
                 // not a part of a refresh, but it may have ended one ([`Worker::outdate`])
                 if slot.awaited.is_empty() { self.answered(&key) } else { self.tell(&key) }
             }
-            Pending::Activate { key, x, y } => {
+            Pending::Activate { key, x, y, click } => {
                 // `activateResult(!reply.isError())`: any error reply is a failed activation
                 if failed {
-                    (self.emit)(HostEvent::ActivateFailed { key, x, y });
+                    (self.emit)(HostEvent::ActivateFailed { key, x, y, click });
                 }
             }
             Pending::AboutToShow { key, path, parent, request } => {
@@ -1222,13 +1222,17 @@ impl Host {
     /// `ProvideXdgActivationToken(token)` and THEN the action, always both: the token call is fire-and-forget, its answer (an item
     /// without that Plasma extension answers `UnknownMethod`) changes nothing (`SystemTray::activate` runs `source->provideXdgActivationToken(token);
     /// source->activate(x, y)` from the token future, `statusnotifieritemsource.cpp:615-620`). Only `Activate` has its reply watched
-    /// (`activateResult`); `SecondaryActivate`, `ContextMenu` and `Scroll` are `QDBus::NoBlock` calls.
-    pub fn act(&self, key: &str, action: Action, x: i32, y: i32, token: Option<String>) {
+    /// (`activateResult`); `SecondaryActivate`, `ContextMenu` and `Scroll` are `QDBus::NoBlock` calls. `click` is the number of the click
+    /// that asked to activate, `None` for another action: the failure of this call bears it ([`HostEvent::ActivateFailed`]).
+    pub fn act(&self, key: &str, action: Action, x: i32, y: i32, click: Option<u64>, token: Option<String>) {
         let Some((service, path)) = split_key(key) else { return };
         if let Some(token) = token.filter(|t| !t.is_empty()) {
             self.fire("ProvideXdgActivationToken", None, service, path, ITEM_IFACE, "ProvideXdgActivationToken", &(token,));
         }
-        let tracked = (action == Action::Activate).then(|| Pending::Activate { key: key.to_string(), x, y });
+        let tracked = match (action, click) {
+            (Action::Activate, Some(click)) => Some(Pending::Activate { key: key.to_string(), x, y, click }),
+            _ => None,
+        };
         self.fire(action.method(), tracked, service, path, ITEM_IFACE, action.method(), &(x, y));
     }
 
