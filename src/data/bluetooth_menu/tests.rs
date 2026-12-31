@@ -5,6 +5,16 @@ use std::sync::{Condvar, MutexGuard};
 /// How long a test waits for an event before it fails; never the thing waited for.
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// Stands for «the model has handled the answer (`Message::Done`) of a refused discovery start», and for nothing else. There is no event to
+/// wait for: such an answer leaves the status as it was, so nothing is published. The pause can miss a wrong handling that comes after it.
+/// On a right program the test fails only if `Scanning` is not published by its end: the action starts before that snapshot is published.
+const REFUSED_SCAN_ANSWER: Duration = Duration::from_millis(30);
+
+/// Stands for «a `StopDiscovery` asked by the closing of the menu has reached the fake», and for nothing else. There is no event to wait for:
+/// an action is asked by a thread of its own, so a marker event sent after the close may be handled before that action is recorded, and
+/// «nothing was asked» publishes nothing. The pause can miss a stop that comes after it, but cannot fail on a right program.
+const NO_STOP_PAUSE: Duration = Duration::from_millis(60);
+
 /// Which actions fail, and with what.
 type Failing = Option<(fn(&BtAction) -> bool, String)>;
 
@@ -254,6 +264,7 @@ fn receive_mode_is_published_changed_and_absent_when_unavailable() {
     fake.change(fixture());
     assert_eq!(wait_for(&handle, |s| s.receive.is_none()).receive, None);
     handle.command(BtCommand::SetReceive(ReceiveMode::Trusted));
+    // a pause, not a marker event: a wrongly asked action reaches the fake by a thread of its own, which may come after the marker
     thread::sleep(Duration::from_millis(20));
     assert_eq!(fake.actions().len(), 1, "an unavailable receiver cannot be changed");
 }
@@ -401,7 +412,7 @@ fn a_click_on_a_device_pairs_connects_or_disconnects() {
     assert_eq!(wait_for(&handle, |s| s.status == BtStatus::AgentUnavailable).status, BtStatus::AgentUnavailable);
     assert!(fake.actions().is_empty());
     fake.send(BtEvent::Agent(true));
-    thread::sleep(Duration::from_millis(40)); // the event comes through the subscription's thread, the command directly
+    wait_events_handled(&fake.events(), &handle);
     handle.command(BtCommand::Device(path("Mouse")));
     assert_eq!(wait_actions(&fake, 2), [BtAction::Device { path: path("Mouse"), method: DeviceMethod::Pair }, BtAction::Trust { path: path("Mouse") }]);
     handle.command(BtCommand::Device(path("keyboard")));
@@ -420,13 +431,15 @@ fn refresh_scans_and_in_progress_is_not_an_error() {
     *fake.fail.lock().unwrap() = Some((|a| matches!(a, BtAction::StartDiscovery { .. }), "org.bluez.Error.InProgress: Operation already in progress".to_string()));
     handle.command(BtCommand::Scan);
     assert_eq!(wait_actions(&fake, 1), [BtAction::StartDiscovery { adapter: "/org/bluez/hci0".into() }]);
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(REFUSED_SCAN_ANSWER);
     assert_eq!(handle.snapshot().status, BtStatus::Scanning);
     // closing the menu ends a running discovery
     let mut scanning = fixture();
     scanning.discovering = true;
+    // a device of its own: once it is in a snapshot, the read that finds the discovery is done
+    scanning.devices.push(device("Discovering", false, false));
     fake.change(scanning);
-    thread::sleep(Duration::from_millis(30));
+    wait_for(&handle, |s| s.devices.iter().any(|d| d.name == "Discovering"));
     handle.set_visible(false);
     assert_eq!(wait_actions(&fake, 2)[1], BtAction::StopDiscovery { adapter: "/org/bluez/hci0".into() });
     wait_for(&handle, |s| s.status == BtStatus::None);
@@ -440,7 +453,7 @@ fn closing_the_menu_leaves_another_programs_discovery_alone() {
     let (fake, handle) = open(scanning);
     wait_for(&handle, |s| s.devices.len() == 4);
     handle.set_visible(false);
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(NO_STOP_PAUSE);
     assert!(fake.actions().is_empty(), "{:?}", fake.actions());
 }
 
