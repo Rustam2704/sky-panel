@@ -619,7 +619,9 @@ impl Model {
                 None => {
                     // `unmapped` before `initial_state` (the XML promises this order for a window that is already gone): the library
                     // would still add the row (addWindow does not test `wasUnmapped`), a row nobody can remove. Not reproduced: M-3.1-1.
+                    // A child may have it as its leader already (`Parent` below accepts a pending window).
                     self.pending.remove(uuid);
+                    self.free_children(uuid, out);
                 }
             },
             WindowEvent::Parent(parent) => {
@@ -758,9 +760,10 @@ impl Model {
         }
     }
 
-    /// The children of a window that goes lose their leader (`setParentWindow(nullptr)` on `unmapped`, :355) and become regular
-    /// windows. Returns those that have a row, in model order.
-    fn free_children(&mut self, gone: &str) -> Vec<String> {
+    /// The end of every path on which a window goes, with a row or still pending: its children lose their leader
+    /// (`setParentWindow(nullptr)` on `unmapped`, :355) and become regular windows, those with a row are named, and the active row is
+    /// worked out again.
+    fn free_children(&mut self, gone: &str, out: &mut Vec<Change>) {
         let mut freed = Vec::new();
         for c in self.windows.iter_mut().chain(self.pending.values_mut()).filter(|c| c.parent.as_deref() == Some(gone)) {
             c.parent = None;
@@ -769,8 +772,12 @@ impl Model {
         for c in &freed {
             self.stamp_new_row(c);
         }
-        freed.retain(|c| self.window(c).is_some());
-        freed
+        for c in freed {
+            if self.window(&c).is_some() {
+                out.push(Change::WindowChanged(c, vec![Role::SkipTaskbar]));
+            }
+        }
+        self.refresh_active(out);
     }
 
     fn add_window(&mut self, w: Window, now_ms: u64, out: &mut Vec<Change>) {
@@ -794,8 +801,7 @@ impl Model {
     fn remove_window(&mut self, index: usize, out: &mut Vec<Change>) {
         let gone = self.windows.remove(index);
         let uuid = gone.uuid.clone();
-        let orphans = self.free_children(&uuid);
-        out.push(Change::WindowRemoved(uuid));
+        out.push(Change::WindowRemoved(uuid.clone()));
         // a transient that demanded attention no longer does so for its leader (:540-560)
         if let Some(leader) = gone.parent.as_ref()
             && gone.flag(state::DEMANDS_ATTENTION)
@@ -803,10 +809,7 @@ impl Model {
         {
             out.push(Change::WindowChanged(leader.clone(), vec![Role::IsDemandingAttention]));
         }
-        for o in orphans {
-            out.push(Change::WindowChanged(o, vec![Role::SkipTaskbar]));
-        }
-        self.refresh_active(out);
+        self.free_children(&uuid, out);
     }
 
     fn set_parent(&mut self, uuid: &str, new: Option<String>, in_model: bool, out: &mut Vec<Change>) {
@@ -1362,6 +1365,25 @@ mod tests {
         assert_eq!(c, vec![Change::WindowRemoved("{lead}".into()), Change::WindowChanged("{dlg}".into(), vec![Role::SkipTaskbar]), active_changed("{dlg}")]);
         assert_eq!(ev(&mut m, "{dlg}", WindowEvent::State(0)), vec![active_changed("{dlg}")]);
         assert_eq!(m.active_window(), None);
+    }
+
+    #[test]
+    fn a_leader_that_goes_before_its_initial_state_frees_its_dialog() {
+        let mut m = Model::new();
+        at(&mut m, Event::Created { uuid: "{mid}".into() });
+        at(&mut m, Event::Created { uuid: "{late}".into() });
+        ev(&mut m, "{late}", WindowEvent::Parent(Some("{mid}".into())));
+        win(&mut m, "{dlg}", "kate", 0);
+        ev(&mut m, "{dlg}", WindowEvent::Parent(Some("{mid}".into())));
+        ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
+        assert_eq!(m.active_window(), Some("{mid}"), "the leader has no row yet");
+        let c = ev(&mut m, "{mid}", WindowEvent::Unmapped);
+        assert_eq!(c, vec![Change::WindowChanged("{dlg}".into(), vec![Role::SkipTaskbar]), active_changed("{dlg}")], "only what has a row is named");
+        assert_eq!(m.window("{dlg}").and_then(|w| w.parent.clone()), None);
+        assert_eq!((m.active_window(), m.last_used(&screens())), (Some("{dlg}"), Some("{dlg}")));
+        // the child that was pending too comes as a regular window
+        ev(&mut m, "{late}", WindowEvent::InitialState);
+        assert_eq!(m.window("{late}").map(|w| w.parent.clone()), Some(None));
     }
 
     #[test]
