@@ -561,7 +561,8 @@ pub enum Fetched {
     Done,
     /// the request failed: the `.retry` file now says when to try again
     Failed,
-    /// another process holds `panel-weather.json.lock` (`fetch_now` returned `True` without fetching)
+    /// another fetcher holds `panel-weather.json.lock`: nobody was asked here, its result comes through the cache file (the original's
+    /// `fetch_now` returned `True` without fetching)
     Busy,
 }
 
@@ -593,15 +594,36 @@ fn next_delay(retry: Option<&Value>) -> Value {
     }
 }
 
-/// `fetch_now(force)`: the detached child of the original, as a function. `force` waits for the lock (`--fetch-force`).
+/// Take the lock for a fetch; false: another fetcher holds it (with `force` that one is waited for). Only a fetcher holds the lock
+/// exclusive; who looks at it ([`fetching`]) or waits for its end ([`LockWait`]) holds it shared, for an instant. So a lock refused as
+/// exclusive and granted as shared is held by lookers alone, and they are waited for: a request refused for their sake would be lost,
+/// since no fetch is under way whose result could come instead. `lookers_only` is called at that point, before the wait. The kernel does
+/// not turn a shared lock into an exclusive one in one step (`flock(2)`): a fetcher that gets in between is waited for, and this request
+/// is made after it, as a forced one is.
+fn take_lock(lock: &std::fs::File, force: bool, lookers_only: &dyn Fn()) -> io::Result<bool> {
+    if !force {
+        match flock(lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(true),
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(e) => return Err(e.into()),
+        }
+        match flock(lock, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => lookers_only(),
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    flock(lock, FlockOperation::LockExclusive)?;
+    Ok(true)
+}
+
+/// `fetch_now(force)`: the detached child of the original, as a function. `force` waits for the lock whoever holds it
+/// (`--fetch-force`); without it a lock another fetcher holds is [`Fetched::Busy`], and one that is only looked at is waited for.
 pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: bool) -> io::Result<Fetched> {
     std::fs::create_dir_all(paths.cache_dir())?;
     let lock = OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock)?;
-    let op = if force { FlockOperation::LockExclusive } else { FlockOperation::NonBlockingLockExclusive };
-    match flock(&lock, op) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(Fetched::Busy),
-        Err(e) => return Err(e.into()),
+    if !take_lock(&lock, force, &|| {})? {
+        return Ok(Fetched::Busy);
     }
     let outcome = fetch(paths, http, now).and_then(|_| {
         if paths.retry.exists() {
@@ -625,10 +647,11 @@ pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: b
     }
 }
 
-/// `fetching()`: another process holds the lock right now.
+/// `fetching()`: a fetcher holds the lock right now. Asked by a shared hold, which only an exclusive one refuses, and only a fetcher's is
+/// exclusive: another look or a waiter is not taken for a fetch, and this look refuses no request ([`take_lock`]).
 pub fn fetching(paths: &Paths) -> bool {
     let Ok(file) = std::fs::File::open(&paths.lock) else { return false };
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
         Ok(()) => false,
         Err(e) => e == rustix::io::Errno::WOULDBLOCK,
     }
@@ -698,7 +721,8 @@ impl Handle {
         self.nudge();
     }
 
-    /// End the thread and wait for it (an unfinished fetch is waited for, at most the 8 s timeout).
+    /// End the thread and wait for it (an unfinished fetch is waited for, at most the 8 s timeout, and before it the fetch of another that
+    /// got in just ahead of it: [`take_lock`]).
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.nudge();
@@ -765,8 +789,8 @@ impl<'a> LockWait<'a> {
         LockWait { paths, wake, out: Arc::default() }
     }
 
-    /// Is another fetch under way? When it is, a waiter is sent out for its end. A waiter that is out answers for the lock: it holds the
-    /// lock itself for a moment, and a request of ours begun in that moment would take it for another fetcher.
+    /// Is another fetch under way? When it is, a waiter is sent out for its end. A waiter that is out answers for the lock: its
+    /// wake is still to come, and the look made after it tells.
     fn look(&self) -> OtherFetch {
         if !self.out.load(Ordering::SeqCst) && !fetching(self.paths) {
             OtherFetch::None
@@ -1039,5 +1063,58 @@ mod tests {
         assert_eq!(d(r#"{"delay": 1}"#), Value::from(2));
         assert_eq!(d(r#"[1]"#), Value::from(15));
         assert_eq!(next_delay(None), Value::from(15));
+    }
+
+    /// The files of a test of the lock, in a directory of its own that goes with the first value.
+    fn lock_paths(test: &str) -> (sky_testbus::ScratchDir, Paths) {
+        let dir = sky_testbus::ScratchDir::new(&format!("weather-lock-{test}"));
+        let paths = Paths::new(dir.join("panel-weather.json"), dir.join("location"));
+        (dir, paths)
+    }
+
+    /// Someone else's hold of the lock, on an open file of its own: it lasts as long as the value.
+    fn held(paths: &Paths, how: FlockOperation) -> std::fs::File {
+        let file = OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock file");
+        flock(&file, how).expect("flock");
+        file
+    }
+
+    struct NotAsked;
+
+    impl Http for NotAsked {
+        fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+            Err("must not be asked".into())
+        }
+    }
+
+    #[test]
+    fn a_request_is_not_refused_by_a_look_at_the_lock() {
+        let (_dir, paths) = lock_paths("looker");
+        let looker = std::cell::Cell::new(Some(held(&paths, FlockOperation::LockShared)));
+        let request = std::fs::File::open(&paths.lock).expect("lock file");
+        // the looker lets go when the request has found that nobody fetches: had it been refused, the looker would still be there
+        assert!(take_lock(&request, false, &|| drop(looker.take())).expect("flock"), "nobody fetches");
+        assert!(looker.take().is_none(), "the request met the looker");
+        assert!(fetching(&paths), "the request holds the lock exclusive, as a fetcher does");
+    }
+
+    #[test]
+    fn a_look_at_the_lock_is_not_taken_for_a_fetch() {
+        let (_dir, paths) = lock_paths("fetching");
+        let looker = held(&paths, FlockOperation::LockShared);
+        assert!(!fetching(&paths), "the lock is held shared: somebody looks at it, nobody fetches");
+        drop(looker);
+        let _fetcher = held(&paths, FlockOperation::LockExclusive);
+        assert!(fetching(&paths), "the lock is held exclusive: a fetch is under way");
+    }
+
+    #[test]
+    fn a_request_is_refused_by_a_fetcher() {
+        let (_dir, paths) = lock_paths("fetcher");
+        let _fetcher = held(&paths, FlockOperation::LockExclusive);
+        let request = std::fs::File::open(&paths.lock).expect("lock file");
+        assert!(!take_lock(&request, false, &|| panic!("a fetcher holds the lock, not lookers alone")).expect("flock"));
+        assert_eq!(fetch_now(&paths, &NotAsked, &|| 1000.0, false).expect("fetch"), Fetched::Busy);
+        assert!(!paths.retry.exists(), "nobody was asked, so nothing failed");
     }
 }
