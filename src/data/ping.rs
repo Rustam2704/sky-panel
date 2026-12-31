@@ -520,12 +520,17 @@ pub fn printed_like_ping(ms: f64) -> f64 {
     (ms * scale).round() / scale
 }
 
+/// How many requests back a reply is still a sample, and how many events of the wire one wake reads at most.
+const WINDOW: u16 = 64;
+
 /// The sender/receiver loop of one target until `stop` becomes readable. `tick` becomes readable once per interval of `ping -i` (a
 /// periodic `timerfd` in the process, an `eventfd` the test writes): the loop keeps no clock of its own.
 ///
 /// At the start and on every tick: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next (one send
 /// per wake, whatever number of intervals passed, as the old deadline loop did). Every reply that arrives records `(now, rtt)`; a
-/// reply and a tick ready at the same wake: the reply is taken first. `mono_now` is the clock of the samples (`now`); the round-trip
+/// reply and a tick ready at the same wake: the reply is taken first. One wake reads at most [`WINDOW`] events: `poll` is
+/// level-triggered, so what is left wakes the loop again at once, together with `stop` and the tick, and replies that come faster than
+/// they are read hold up neither. `mono_now` is the clock of the samples (`now`); the round-trip
 /// time is the difference of the wire's stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the
 /// wire's clock just before the send where the kernel gave none), so neither depends on when this thread got the CPU. `alive` is
 /// cleared when the loop ends for any reason.
@@ -540,7 +545,7 @@ fn run<W: Wire>(wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples
 
 /// [`run`] whose first request has the number after `seq` (tests start it near the end of the numbers).
 fn run_after<W: Wire>(mut seq: u16, mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
-    // the send times of the requests not answered yet, the last 64 at most: the reply that becomes a sample takes the entry away, a
+    // the send times of the requests not answered yet, of the last `WINDOW` at most: the reply that becomes a sample takes the entry away, a
     // recorded loss leaves it (the late reply is still a sample)
     let mut sent: HashMap<u16, Nanos> = HashMap::new();
     // the request the next tick has to account for: `None` when nothing was sent yet, the last send failed, or its loss is recorded
@@ -567,7 +572,7 @@ fn run_after<W: Wire>(mut seq: u16, mut wire: W, tick: &OwnedFd, stop: &OwnedFd,
                     seq = try_seq;
                     unaccounted = Some(seq);
                     sent.insert(seq, sent_at);
-                    sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
+                    sent.retain(|k, _| seq.wrapping_sub(*k) < WINDOW);
                 }
                 // no route, buffer full, ...: nothing was sent, nothing is recorded; the next tick tries again
                 Err(e) => {
@@ -607,7 +612,7 @@ fn run_after<W: Wire>(mut seq: u16, mut wire: W, tick: &OwnedFd, stop: &OwnedFd,
             break;
         }
         if readable {
-            loop {
+            for _ in 0..WINDOW {
                 match wire.recv() {
                     // the stamps of one request (scheduler, then driver) are each later than the one before: the last is the
                     // closest to the wire, whatever order they are read in
@@ -1196,6 +1201,73 @@ mod tests {
             assert_eq!(got, [Some(250.0), None], "request 0 is lost like any other");
             drop(stop_worker);
             worker.join().expect("worker ends");
+        });
+    }
+
+    #[test]
+    fn a_flood_of_replies_holds_up_neither_the_tick_nor_the_stop() {
+        use std::sync::mpsc::{Sender, channel};
+
+        /// A wire that always has one more reply while `flood` is on.
+        struct FloodWire<'a> {
+            flood: &'a AtomicBool,
+            readable: OwnedFd,
+            sent: Sender<u16>,
+            read: Option<Sender<()>>,
+        }
+
+        impl Wire for FloodWire<'_> {
+            fn now(&self) -> Nanos {
+                0
+            }
+            fn send(&mut self, seq: u16) -> std::io::Result<()> {
+                let _ = self.sent.send(seq);
+                Ok(())
+            }
+            fn fd(&self) -> BorrowedFd<'_> {
+                self.readable.as_fd()
+            }
+            fn recv(&mut self) -> std::io::Result<Option<Heard>> {
+                if let Some(read) = self.read.take() {
+                    let _ = read.send(());
+                }
+                Ok(self.flood.load(Ordering::SeqCst).then_some(Heard::Reply { seq: 1, at: 0 }))
+            }
+        }
+
+        /// The end of the flood on every way out of the test body: a worker that is stuck in it could not be joined.
+        struct FloodEnds<'a>(&'a AtomicBool);
+
+        impl Drop for FloodEnds<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let guard = Duration::from_secs(5);
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        let flood = AtomicBool::new(true);
+        let ((sent, sends), (read, reads), (end, ends)) = (channel(), channel(), channel());
+        // readable for good: a counter nobody reads
+        let wire = FloodWire { flood: &flood, readable: eventfd(1, EventfdFlags::CLOEXEC).expect("eventfd"), sent, read: Some(read) };
+        std::thread::scope(|scope| {
+            let _flood_ends = FloodEnds(&flood);
+            let (tick, stop, samples, alive) = (&tick, &stop, &samples, &alive);
+            scope.spawn(move || {
+                run(wire, tick, stop, samples, alive, &|| 100.0);
+                let _ = end.send(());
+            });
+            let stop_worker = StopOnDrop(stop);
+            assert_eq!(sends.recv_timeout(guard), Ok(1));
+            reads.recv_timeout(guard).expect("the worker reads the flood");
+            interval(tick);
+            let next = sends.recv_timeout(guard);
+            drop(stop_worker);
+            let ended = ends.recv_timeout(guard);
+            assert_eq!((next, ended), (Ok(2), Ok(())), "(the request of the tick, the end of the worker) while replies keep coming");
         });
     }
 
