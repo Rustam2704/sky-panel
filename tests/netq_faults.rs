@@ -1,5 +1,5 @@
 //! Faults of the measuring loop that the original `netqd` had too, so that no recorded example of it (`tests/netq_fixtures.rs`) can
-//! show them: a read of `/proc/net/route` or `/proc/net/dev` that fails.
+//! show them: a read of `/proc/net/route` or `/proc/net/dev` that fails, and a route that moves while its gateway stays the same.
 //!
 //! The real [`Engine`] on the real [`FsSources`], whose `/proc` is a folder of the test: a failed read is a file that is not there.
 //! The probes record what they are told and always have the same summary; the link is always the Wi-Fi one.
@@ -14,16 +14,20 @@ use sky_panel::data::ping::{Num, Probe, Summary};
 /// One `retarget`: the target, the interval, `force`.
 type Told = (Option<String>, u32, bool);
 
-/// A probe that is alive, has good samples and records its `retarget`s.
+/// A probe that has good samples and records its `retarget`s; it is alive unless the test says it died.
 #[derive(Default)]
-struct Recorded(Vec<Told>);
+struct Recorded {
+    told: Vec<Told>,
+    died: bool,
+}
 
 impl Probe for Recorded {
     fn retarget(&mut self, target: Option<&str>, interval: u32, force: bool) {
-        self.0.push((target.map(str::to_string), interval, force));
+        self.told.push((target.map(str::to_string), interval, force));
+        self.died = false;
     }
     fn alive(&self) -> bool {
-        true
+        !self.died
     }
     fn summary(&mut self, _now: f64) -> Option<Summary> {
         Some(Summary { now: Some(Num::Float(25.0)), median: Some(Num::Float(24.0)), loss: 0, lost: 0, fresh: true, window: 10 })
@@ -80,10 +84,10 @@ impl Bench {
 
     /// One pass, with what the router probe and the internet probe were told in it.
     fn pass(&mut self, t: f64) -> (Frame, Vec<Told>, Vec<Told>) {
-        self.engine.router.0.clear();
-        self.engine.internet.0.clear();
+        self.engine.router.told.clear();
+        self.engine.internet.told.clear();
         let frame = self.engine.iterate(t);
-        (frame, self.engine.router.0.clone(), self.engine.internet.0.clone())
+        (frame, self.engine.router.told.clone(), self.engine.internet.told.clone())
     }
 }
 
@@ -129,6 +133,37 @@ fn a_route_table_without_a_default_route_is_no_network() {
         assert_eq!((path(&f), f.verdict.as_str(), &f.ping), ((None, None), "No network connection", &PingView::Off), "{name}");
         assert_eq!((router, internet), (vec![(None, 5, true)], vec![(None, 1, true)]), "{name}");
     }
+}
+
+#[test]
+fn a_path_that_moved_in_either_half_starts_both_probes_anew() {
+    // the same network by Wi-Fi and then by cable; another gateway on the same interface; both at once
+    for (name, iface, gw, gateway) in [("iface", "enp1s0", GW1, "192.168.1.1"), ("gateway", "wlan0", GW5, "192.168.5.1"), ("both", "enp1s0", GW5, "192.168.5.1")] {
+        let mut b = Bench::new(&format!("moved-{name}"));
+        b.route("wlan0", GW1);
+        b.pass(1000.0);
+        let (_, router, internet) = b.pass(1006.0);
+        assert_eq!((router, internet), (vec![], vec![]), "{name}: a look that finds the same path");
+        b.route(iface, gw);
+        let (f, router, internet) = b.pass(1012.0);
+        assert_eq!(path(&f), (Some(iface), Some(gateway)), "{name}");
+        assert_eq!((router, internet), (vec![(Some(gateway.to_string()), 5, true)], vec![(Some("1.1.1.1".to_string()), 1, true)]), "{name}");
+        let (_, router, internet) = b.pass(1018.0);
+        assert_eq!((router, internet), (vec![], vec![]), "{name}: the path it moved to is the path now");
+    }
+}
+
+#[test]
+fn a_probe_that_died_is_started_again_alone() {
+    let mut b = Bench::new("died");
+    b.route("wlan0", GW1);
+    b.pass(1000.0);
+    b.engine.router.died = true;
+    let (_, router, internet) = b.pass(1006.0);
+    assert_eq!((router, internet), (vec![(Some("192.168.1.1".to_string()), 5, true)], vec![]));
+    b.engine.internet.died = true;
+    let (_, router, internet) = b.pass(1012.0);
+    assert_eq!((router, internet), (vec![], vec![(Some("1.1.1.1".to_string()), 1, true)]));
 }
 
 /// The rates of the tooltip's last line.

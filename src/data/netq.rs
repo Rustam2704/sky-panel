@@ -374,13 +374,16 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
         self.iface.as_deref()
     }
 
-    /// The route as it was just read: the probes are started anew where it moved or where one died, and it is the engine's route from now on.
+    /// The route as it was just read is the engine's from now on. The samples of a probe belong to the path they were measured on, the
+    /// interface and the gateway together: when either half moved, both probes start anew (the original looked at the gateway for the
+    /// router and at having an interface at all for the internet, and judged a new path by the samples of the old one).
     fn follow(&mut self, (new_iface, new_gw): Route) {
+        let moved = new_iface != self.iface || new_gw != self.gw;
         // ping dies when there is no route yet (right after boot): start it again
-        if new_gw != self.gw || (new_gw.is_some() && !self.router.alive()) {
+        if moved || (new_gw.is_some() && !self.router.alive()) {
             self.router.retarget(new_gw.as_deref(), 5, true);
         }
-        if new_iface.is_none() != self.iface.is_none() || (new_iface.is_some() && !self.internet.alive()) {
+        if moved || (new_iface.is_some() && !self.internet.alive()) {
             self.internet.retarget(new_iface.as_ref().map(|_| INTERNET), 1, true);
         }
         self.iface = new_iface;
