@@ -233,12 +233,14 @@ pub struct MenuView {
     pointer: Option<(f64, f64)>,
     /// the greatest height of the window; rows below it are scrolled to
     limit: Option<u32>,
+    /// the width of the window, once it is known
+    window_width: Option<u32>,
     scroll: f64,
 }
 
 impl MenuView {
     pub fn new(root: MenuItem) -> MenuView {
-        let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, pointer: None, limit: None, scroll: 0.0 };
+        let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, pointer: None, limit: None, window_width: None, scroll: 0.0 };
         view.rebuild_rows();
         view
     }
@@ -361,6 +363,11 @@ impl MenuView {
         self.scroll = self.scroll.min(self.scroll_end());
     }
 
+    /// The window is `width` px wide: what is beside it is over no row.
+    pub fn set_window_width(&mut self, width: u32) {
+        self.window_width = Some(width);
+    }
+
     /// The height of the window.
     pub fn window_height(&self) -> u32 {
         let all = Self::height(&self.rows).ceil() as u32;
@@ -393,8 +400,12 @@ impl MenuView {
         self.rows.iter().map(|r| if let Row::Item(m) = r { Some(m.id) } else { None }).collect()
     }
 
-    /// The row at `y` of the window.
-    pub fn row_at(&self, y: f64) -> Option<usize> {
+    /// The row under the point `(x, y)` of the window: the one answer for the light, a press, its release and the wheel. A point outside the
+    /// window (a held button is followed there) is over no row.
+    pub fn row_at(&self, (x, y): (f64, f64)) -> Option<usize> {
+        if x < 0.0 || self.window_width.is_some_and(|w| x >= f64::from(w)) || y < 0.0 || y >= f64::from(self.window_height()) {
+            return None;
+        }
         // a list that scrolls shows no row over its padding: what is scrolled away there cannot be clicked
         if self.scroll_end() > 0.0 && !(PAD..f64::from(self.window_height()) - PAD).contains(&y) {
             return None;
@@ -407,8 +418,7 @@ impl MenuView {
     /// The lit row: the one a press at the pointer's place takes, when it can be lit. It is worked out from that place whenever it is
     /// asked for, so no change of the rows, of the scroll or of the limit leaves the light on another row.
     pub fn hover(&self) -> Option<usize> {
-        let (_, y) = self.pointer?;
-        self.row_at(y).filter(|i| match &self.rows[*i] {
+        self.row_at(self.pointer?).filter(|i| match &self.rows[*i] {
             Row::Item(m) => m.enabled,
             Row::Back(_) => true,
             Row::Separator => false,
@@ -861,17 +871,17 @@ mod tests {
         assert!(!v.scroll_by(-3.0), "without a limit there is nothing to scroll");
         v.set_limit(384);
         assert_eq!(v.window_height(), 384);
-        assert_eq!(v.row_at(PAD + 1.0), Some(0));
+        assert_eq!(v.row_at((20.0, PAD + 1.0)), Some(0));
         assert!(v.scroll_by(-2.0));
-        assert_eq!(v.row_at(PAD + 1.0), Some(2), "two rows down");
+        assert_eq!(v.row_at((20.0, PAD + 1.0)), Some(2), "two rows down");
         assert!(v.scroll_by(-100.0));
-        assert_eq!(v.row_at(384.0 - PAD - 2.0), Some(29), "the last row is reached");
+        assert_eq!(v.row_at((20.0, 384.0 - PAD - 2.0)), Some(29), "the last row is reached");
         assert!(!v.scroll_by(-1.0), "the end");
         v.apply(0, long(3));
-        assert_eq!((v.window_height(), v.row_at(PAD + 1.0)), (MenuView::height(v.rows()).ceil() as u32, Some(0)), "a shorter menu is whole");
+        assert_eq!((v.window_height(), v.row_at((20.0, PAD + 1.0))), (MenuView::height(v.rows()).ceil() as u32, Some(0)), "a shorter menu is whole");
         v.set_limit(384);
         v.scroll_by(-2.0);
-        assert_eq!((v.row_at(3.0), v.row_at(384.0 - 3.0)), (None, None), "rows scrolled under the padding are not clicked");
+        assert_eq!((v.row_at((20.0, 3.0)), v.row_at((20.0, 384.0 - 3.0))), (None, None), "rows scrolled under the padding are not clicked");
         assert!(all > 384);
     }
 
@@ -935,9 +945,29 @@ mod tests {
         let two = vec![Row::Item(leaf(1, "a")), Row::Item(leaf(2, "b"))];
         assert_eq!(MenuView::height(&two), 82.0);
         let v = MenuView::new(sample());
-        assert_eq!(v.row_at(20.0), Some(0));
-        assert_eq!(v.row_at(46.0), None, "the separator is not a target");
-        assert_eq!(v.row_at(2.0), None, "the top pad");
+        assert_eq!(v.row_at((20.0, 20.0)), Some(0));
+        assert_eq!(v.row_at((20.0, 46.0)), None, "the separator is not a target");
+        assert_eq!(v.row_at((20.0, 2.0)), None, "the top pad");
+    }
+
+    #[test]
+    fn a_point_outside_the_window_is_over_no_row() {
+        let mut v = MenuView::new(sample());
+        assert_eq!(v.row_at((5000.0, 20.0)), Some(0), "no window yet");
+        v.set_window_width(200);
+        for (x, row) in [(-5.0, None), (-0.1, None), (0.0, Some(0)), (199.9, Some(0)), (200.0, None), (205.0, None)] {
+            assert_eq!(v.row_at((x, 20.0)), row, "{x}");
+        }
+        for y in [-20.0, f64::from(v.window_height()) + 20.0] {
+            assert_eq!(v.row_at((20.0, y)), None, "{y}");
+        }
+        // the light goes by the same answer: a held button is followed beside the window, and the window may become narrower
+        assert!(v.point_at(Some((150.0, 20.0))));
+        assert!(v.point_at(Some((205.0, 20.0))));
+        assert_eq!(v.hover(), None);
+        assert!(v.point_at(Some((150.0, 20.0))));
+        v.set_window_width(140);
+        assert_eq!(v.hover(), None);
     }
 
     #[test]

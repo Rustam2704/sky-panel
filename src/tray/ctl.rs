@@ -1046,11 +1046,13 @@ impl TrayCtl {
             };
             m.surface.resize(&globals, env.qh, size, &place, 1);
         }
+        m.view.set_window_width(m.surface.size().0);
         self.draw_menu(env);
     }
 
     fn menu_input(&mut self, env: &mut Env<'_>, ev: Ev) -> Outcome {
         let Some(m) = self.menu.as_mut() else { return Outcome::default() };
+        m.view.set_window_width(m.surface.size().0);
         match ev {
             Ev::Enter(pos) | Ev::Motion(pos) => {
                 if let Ev::Motion(_) = ev
@@ -1079,7 +1081,7 @@ impl TrayCtl {
             }
             Ev::WheelX { .. } => {}
             Ev::Button { button, down: true, pos } => {
-                let row = m.view.row_at(pos.1);
+                let row = m.view.row_at(pos);
                 m.held.press(button, row);
                 if button == Button::Left {
                     m.drag = m.view.scrolls().then(|| DragScroll::begin(pos.1, m.view.scroll()));
@@ -1087,7 +1089,7 @@ impl TrayCtl {
             }
             Ev::Button { button, down: false, pos } => {
                 if button == Button::Left && m.drag.take().is_some_and(|drag| drag.scrolling()) { return Outcome::default(); }
-                let row = m.view.row_at(pos.1);
+                let row = m.view.row_at(pos);
                 let Some(clicked) = m.held.release(button, row) else { return Outcome::default() };
                 if button != Button::Left {
                     return Outcome::default();
@@ -1686,6 +1688,22 @@ mod tests {
         d.title = "another title".into();
         t.host_event(HostEvent::Item(d));
         assert!(!t.dirty, "a title is not on the grid");
+    }
+
+    #[test]
+    fn a_button_let_go_beside_the_menu_at_the_height_of_its_row_is_no_click() {
+        let item = |id: i32| MenuItem { id, label: format!("row {id}"), enabled: true, visible: true, ..MenuItem::default() };
+        let mut view = MenuView::new(MenuItem { children: vec![item(1), item(2)], ..item(0) });
+        view.set_window_width(200);
+        let y = 60.0;
+        for (x, click) in [(-5.0, None), (205.0, None), (20.0, Some(1)), (190.0, Some(1))] {
+            let mut held = Held::default();
+            held.press(Button::Left, view.row_at((20.0, y)));
+            assert_eq!(held.release(Button::Left, view.row_at((x, y))), click, "let go at {x}");
+        }
+        let mut held = Held::default();
+        held.press(Button::Left, view.row_at((-5.0, y)));
+        assert_eq!(held.release(Button::Left, view.row_at((20.0, y))), None, "pressed beside it");
     }
 
     #[test]
