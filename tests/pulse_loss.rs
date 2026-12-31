@@ -11,6 +11,14 @@
 //! and its restart is found again by itself (inotify on the socket directory, no restart of the worker); a server that does not exist
 //! yet when the panel starts (even its directory) is picked up when it appears. Skipped when `pipewire`, `pipewire-pulse` or `pactl` is
 //! missing.
+//!
+//! What goes by the clock here. Every `expect(&rx, …, secs, …)`, like every `recv_timeout` whose answer is required, is a guard
+//! against a hang and not a wait for time: the wait ends with what comes through the channel.
+//! `Stack::wait_until` looks again and again until a guard runs out and is used only for what the panel's worker does not tell
+//! (PipeWire's socket file, `pactl`'s answers, the count of the scripted listener), never for the worker's states, which come through
+//! the channel. `nothing_for` is a pause, since «nothing comes» has no event. Two asserts are bounds on time by their nature: a stop
+//! is under `STOP_BOUND` because it does not wait for the pause between attempts, and the last test ends with a lower bound
+//! (`SETTLE_GAP * SETTLE_TRIES` at the least up to the last connection), which a slow machine cannot fail.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::PathBuf;
@@ -23,6 +31,11 @@ use sky_panel::data::pulse::{self, AudioState, Config, Handle, MuteControl, Reco
 
 /// A guard against a hang, never the thing waited for.
 const HANG_GUARD: Duration = Duration::from_secs(5);
+
+/// The longest a stop of the worker may take while it sleeps between two attempts: 1.25 s. The test stops it after more than
+/// `SETTLE_TRIES + 5` attempts, so the pause in force is at least `retry_gap(SETTLE_TRIES + 6)` = 50 ms × 2⁶ = 3.2 s: a stop that
+/// waited for the pause takes about 3 s, one that woke the worker takes milliseconds.
+const STOP_BOUND: Duration = pulse::RETRY_MAX.checked_div(4).expect("a quarter");
 
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -242,6 +255,8 @@ fn expect(rx: &Receiver<AudioState>, what: &str, secs: u64, mut pred: impl FnMut
     }
 }
 
+/// No state for `ms`. «Nothing comes» has no event, so this is a pause by the clock. It cannot fail on a sound program, provided the
+/// caller has first waited for the LAST state of its step (each call says which that is); it can miss a fault that shows after `ms`.
 fn nothing_for(rx: &Receiver<AudioState>, ms: u64, what: &str) {
     if let Ok(s) = rx.recv_timeout(Duration::from_millis(ms)) {
         panic!("{what}: unexpected state {s:?}");
@@ -282,6 +297,7 @@ fn the_state_of_a_real_server_equals_pactls() {
     expect(&rx, "recording", 5, |s| s.recording == Recording::Yes);
     st.stop_recording();
     expect(&rx, "recording ended", 5, |s| s.recording == Recording::No);
+    // the last state of the step is the one waited for above: the stream is gone, and nothing else has been touched since
     nothing_for(&rx, 400, "idle: no event, no state");
 }
 
@@ -317,6 +333,7 @@ fn a_stopped_and_restarted_server_is_recovered_without_restarting_the_worker() {
     st.stop_pulse(false);
     let down = expect(&rx, "unavailable after SIGTERM", 5, |s| !s.available);
     assert_eq!(down, AudioState::unavailable());
+    // the last state of the step is `down`: the whole of `unavailable()`, after which a server that is gone changes nothing
     nothing_for(&rx, 300, "nothing more while it is down (no polling, no flapping)");
 
     // it comes back (new process, new socket, no sink yet): the connection is made by itself; the sink appears -> events -> available
@@ -356,6 +373,7 @@ fn a_server_that_starts_after_the_panel_is_picked_up() {
     let (_h, rx) = worker(st.config());
     let first = expect(&rx, "unavailable at start", 5, |_| true);
     assert_eq!(first, AudioState::unavailable());
+    // the last state of the step is `first`, `unavailable()`: there is no server yet to say anything else
     nothing_for(&rx, 300, "waiting");
     st.start();
     st.pactl(&["set-sink-volume", "t1", "77%"]);
@@ -538,7 +556,7 @@ fn a_server_that_keeps_closing_is_asked_again() {
     Stack::wait_until("repeated attempts", || count.load(std::sync::atomic::Ordering::SeqCst) > pulse::SETTLE_TRIES + 5);
     let stopping = Instant::now();
     h.stop();
-    assert!(stopping.elapsed() < Duration::from_millis(500), "stop waited for the pause: {:?}", stopping.elapsed());
+    assert!(stopping.elapsed() < STOP_BOUND, "stop waited for the pause: {:?}", stopping.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
