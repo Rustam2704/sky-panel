@@ -347,9 +347,9 @@ impl Gui<'_> {
     }
 }
 
-/// The tooltip of one surface, as GTK 3 shows one: after the pointer has rested [`TOOLTIP_DELAY`] on a widget with a tooltip, hidden
-/// when the pointer leaves the widget or the surface, and on a press or key - then not shown again until the pointer moves to
-/// another widget. Use: in every pass, each widget with a tooltip calls [`offer`](Self::offer); before `g.finish()` the pass calls
+/// The tooltip of one surface, as GTK 3 shows one: [`TOOLTIP_DELAY`] after the pointer has entered a widget with a tooltip (moving
+/// inside the widget does not start the delay again), hidden when the pointer leaves the widget or the surface, and on a press or
+/// key - then not shown again until the pointer moves to another widget. Use: in every pass, each widget with a tooltip calls [`offer`](Self::offer); before `g.finish()` the pass calls
 /// [`end_pass`](Self::end_pass). `App::deadline` returns [`deadline`](Self::deadline), `App::timer` calls [`timer`](Self::timer),
 /// and `App::surfaces` lists [`role`](Self::role) while it is `Some` (its frame paints [`text`](Self::text) with `Gui::tooltip`).
 #[derive(Debug, Default)]

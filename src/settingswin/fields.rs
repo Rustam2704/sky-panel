@@ -303,8 +303,8 @@ impl Gui<'_> {
     }
 
     /// An editable combo box: a text field with an arrow; its list (all `options` that contain the typed text) opens on the arrow or while
-    /// typing. Returns `(finished, text_changed_by_choice)`: `finished` = `editingFinished` / `accepted` / a choice; the chosen option
-    /// replaces the text.
+    /// typing. Returns a [`FieldOut`]: `finished` = `editingFinished` / `accepted` / a choice; `changed` = the text changed, by typing
+    /// or by a choice. The chosen option replaces the text.
     pub fn combo(&mut self, id: &str, r: Rect, text: &mut String, options: &[String], enabled: bool) -> FieldOut {
         let cid = self.id(id);
         let arrow_id = self.id(&format!("{id}.arrow"));
