@@ -567,6 +567,16 @@ fn hold_lock(paths: &Paths) -> std::fs::File {
     holder
 }
 
+/// Some tests build their state by a bound that root does not have: a file's mode, `RLIMIT_NPROC`. As root (in a container) they would fail
+/// for where they run, not for the program: there this says so and answers false.
+fn ordinary_user(test: &str) -> bool {
+    let root = rustix::process::geteuid().is_root();
+    if root {
+        eprintln!("{test}: not run, it needs an ordinary user: root is bound neither by a file's mode nor by RLIMIT_NPROC");
+    }
+    !root
+}
+
 /// `0o200`: the worker's look at the lock, which opens the file for reading, finds nobody, and its request, which opens it for writing, is
 /// refused. To the worker this is a fetcher that took the lock between the two, and no test has to be quick for it.
 fn lock_mode(lock: &std::path::Path, mode: u32) {
@@ -578,6 +588,9 @@ fn lock_mode(lock: &std::path::Path, mode: u32) {
 /// for anything: the next one is not held back by it. The clock stands still, so a request that waits for a minute to pass never comes.
 #[test]
 fn a_request_refused_for_the_lock_is_made_when_the_lock_is_let_go() {
+    if !ordinary_user("a_request_refused_for_the_lock_is_made_when_the_lock_is_let_go") {
+        return;
+    }
     let (_dir, paths) = sandbox("lock-refused");
     let holder = hold_lock(&paths);
     let requests = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_WRITE);
@@ -608,6 +621,9 @@ fn a_request_refused_for_the_lock_is_made_when_the_lock_is_let_go() {
 /// with all they did.
 #[test]
 fn a_refused_request_is_not_repeated_at_once_where_the_lock_cannot_be_waited_for() {
+    if !ordinary_user("a_refused_request_is_not_repeated_at_once_where_the_lock_cannot_be_waited_for") {
+        return;
+    }
     let (_dir, paths) = sandbox("lock-unreadable");
     let holder = hold_lock(&paths);
     let requests = Watched::new(&paths.lock, inotify::WatchFlags::OPEN | inotify::WatchFlags::CLOSE_WRITE);
@@ -628,6 +644,9 @@ fn a_refused_request_is_not_repeated_at_once_where_the_lock_cannot_be_waited_for
 /// The same lock: once the gap has passed the request is made again, by the worker's own deadline, for nothing else wakes it.
 #[test]
 fn a_refused_request_is_repeated_after_the_gap_where_the_lock_cannot_be_waited_for() {
+    if !ordinary_user("a_refused_request_is_repeated_after_the_gap_where_the_lock_cannot_be_waited_for") {
+        return;
+    }
     let (_dir, paths) = sandbox("lock-unreadable-gap");
     let holder = hold_lock(&paths);
     let seen = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_WRITE);
@@ -658,6 +677,9 @@ fn a_refused_request_is_repeated_after_the_gap_where_the_lock_cannot_be_waited_f
 /// own: the limit would hold for every test of this one.
 #[test]
 fn a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent() {
+    if !ordinary_user("a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent") {
+        return;
+    }
     const ALONE: &str = "SKY_PANEL_TEST_NO_THREADS";
     if std::env::var_os(ALONE).is_none() {
         let name = "a_held_lock_is_looked_at_again_after_the_gap_where_no_waiter_can_be_sent";
