@@ -718,8 +718,8 @@ impl Model {
     }
 
     /// Work out the active row: the leader of the window that has the `ACTIVE` bit. While two windows have it (the new one got its
-    /// mark before the old one lost it) the one that gained it last counts. A leader that is still pending has no row: none is active
-    /// until its `initial_state`. Called at the end of every path that changes the bit of a window of the model, a parent link (a
+    /// mark before the old one lost it) the one that gained it last counts. While the leader is still pending
+    /// it has no row, and no row is active. Called at the end of every path that changes the bit of a window of the model, a parent link (a
     /// pending window's too: [`Model::leader_of`] walks through it) or the set of windows; when the answer changed, names the window
     /// whose `IsActive` is to be read again. [`Event::Reset`] has nothing to work out: the new model has no window and no active row.
     ///
@@ -1332,7 +1332,7 @@ mod tests {
         assert_eq!(c, vec![Change::WindowChanged("{lead}".into(), vec![Role::IsActive])]);
         assert!(m.is_active("{lead}") && !m.is_active("{dlg}"));
         assert_eq!(m.window("{lead}").and_then(|w| w.last_activated), Some(1000));
-        // a second window activates before the first one deactivates (KWin order): no spurious None
+        // a second window gains the mark before the first one loses it: no None in between and none after
         win(&mut m, "{b}", "foot", 0);
         ev(&mut m, "{b}", WindowEvent::State(state::ACTIVE));
         assert!(m.is_active("{b}"));
@@ -1480,6 +1480,7 @@ mod tests {
         let mut m = lead_and_dialog();
         ev(&mut m, "{dlg}", WindowEvent::State(state::ACTIVE));
         assert_eq!(ev(&mut m, "{dlg}", WindowEvent::Unmapped), vec![Change::WindowRemoved("{dlg}".into()), active_changed("{lead}")]);
+        // never painted: KWin sends the window's mark 21-41 µs later in the same batch, applied whole before a draw (r3b-bench-xdialog)
         assert_eq!(m.active_window(), None);
         ev(&mut m, "{lead}", WindowEvent::State(state::ACTIVE));
         assert!(m.is_active("{lead}"));
