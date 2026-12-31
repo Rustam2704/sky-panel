@@ -1277,6 +1277,7 @@ fn a_refused_scan_is_asked_again_when_the_device_can_scan() {
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
     handle.set_menu(MenuState::Open);
     assert_eq!(fake.wait_scans(1), 1);
+    // the pause is the test: a clock of the refusal's own would ask again inside it; no constant of the model is that time, and the 2.5 s stay under the open menu's usual cadence, which does ask again
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(fake.scans(), 1, "no timer of its own");
     raw.devices[0].state = 30;
@@ -1657,7 +1658,8 @@ fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
 #[test]
 fn reaching_ip_config_cancels_the_deadline() {
     let fake = Arc::new(Fake::new(fixture()));
-    let handle = Menu::with_timeout(&fake, Duration::from_millis(600));
+    let deadline = Duration::from_millis(600);
+    let handle = Menu::with_timeout(&fake, deadline);
     handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
@@ -1667,7 +1669,9 @@ fn reaching_ip_config_cancels_the_deadline() {
     going.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
     fake.state(going.clone(), 40, 30, 0);
     fake.state(going, 70, 60, 0);
-    std::thread::sleep(Duration::from_millis(900));
+    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
+    std::thread::sleep(deadline + deadline / 2);
+    settled(&fake, &handle);
     assert_eq!(fake.actions().len(), 1, "{:?}", fake.actions());
 }
 
@@ -2158,8 +2162,7 @@ fn actions_reach_network_manager_in_the_order_they_were_issued() {
     handle.command(WifiCommand::Activate { key: alpha });
     // the loop is free (the second command is already the news), the second action waits behind the first
     wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && r.state == WifiState::Connecting));
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(fake.actions().len(), 1, "{:?}", fake.actions());
+    assert_quiet_holding(&fake, &handle, 1, 2);
     fake.release();
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[0], NmAction::Activate { connection, .. } if connection == "/C/2"), "{actions:?}");
@@ -2251,12 +2254,14 @@ fn another_network_that_succeeds_does_not_replace_the_one_a_key_was_tried_for() 
 #[test]
 fn a_disconnect_while_connecting_is_not_a_failure_later() {
     let fake = Arc::new(Fake::new(sae_beta()));
-    let handle = start_beta(&fake, Duration::from_millis(500));
+    let deadline = Duration::from_millis(500);
+    let handle = start_beta(&fake, deadline);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Deactivate { key });
     wait_actions(&fake, 2);
     idle_beta(&fake, sae_beta());
-    std::thread::sleep(Duration::from_millis(700));
+    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
+    std::thread::sleep(deadline + deadline / 2);
     assert_quiet(&fake, &handle, 2);
     let s = wait_for(&handle, |s| s.rows.len() == 3);
     assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
@@ -2455,10 +2460,12 @@ fn a_refused_disconnect_leaves_the_attempt_in_progress_alone() {
 #[test]
 fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {
     let fake = Arc::new(Fake::new(sae_beta()));
-    let handle = start_beta(&fake, Duration::from_millis(500));
+    let deadline = Duration::from_millis(500);
+    let handle = start_beta(&fake, deadline);
     handle.command(WifiCommand::SetWireless(false));
     wait_actions(&fake, 2);
-    std::thread::sleep(Duration::from_millis(700));
+    // the pause is the test: the deadline passes in it, and a deadline that still acts is the failure; a slow machine only makes the pause longer, so it cannot fail a right program
+    std::thread::sleep(deadline + deadline / 2);
     assert_quiet(&fake, &handle, 2);
 }
 
