@@ -39,9 +39,11 @@ impl Item {
 }
 
 /// What the stand-in helper recorded: `(output, desktop)` of every `QueueSwitch`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Memory {
     switches: Arc<Mutex<Vec<(String, f64)>>>,
+    /// the same calls as events, for the test that waits for one
+    taken: Sender<(String, f64)>,
     fail: bool,
 }
 
@@ -51,7 +53,8 @@ impl Memory {
         if self.fail {
             return Err(zbus::fdo::Error::Failed("no".into()));
         }
-        self.switches.lock().unwrap().push((output, desktop));
+        self.switches.lock().unwrap().push((output.clone(), desktop));
+        let _ = self.taken.send((output, desktop));
         Ok(())
     }
 }
@@ -59,6 +62,7 @@ impl Memory {
 struct FakeHelper {
     conn: Connection,
     memory: Memory,
+    taken: Receiver<(String, f64)>,
 }
 
 impl FakeHelper {
@@ -73,7 +77,8 @@ impl FakeHelper {
     }
 
     fn serve(d: &TestBus, item: Item, fail: bool) -> FakeHelper {
-        let memory = Memory { switches: Arc::default(), fail };
+        let (tell, taken) = mpsc::channel();
+        let memory = Memory { switches: Arc::default(), taken: tell, fail };
         let conn = Builder::address(d.address())
             .unwrap()
             .name(windowmemory::NAME)
@@ -84,7 +89,12 @@ impl FakeHelper {
             .unwrap()
             .build()
             .expect("helper");
-        FakeHelper { conn, memory }
+        FakeHelper { conn, memory, taken }
+    }
+
+    /// The next `QueueSwitch` the helper took.
+    fn next_switch(&self, what: &str) -> (String, f64) {
+        self.taken.recv_timeout(GUARD).unwrap_or_else(|e| panic!("waiting for {what}: {e}"))
     }
 
     fn set(&self, text: &str) {
@@ -115,9 +125,9 @@ fn worker(d: &TestBus) -> (Client, Receiver<Event>) {
     (client, rx)
 }
 
-/// The next `Event::Desktops` text (owner events are skipped), or panic after 5 s.
+/// The next `Event::Desktops` text (owner events are skipped), or panic after `GUARD`.
 fn next_desktops(rx: &Receiver<Event>, what: &str) -> String {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + GUARD;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(left) {
@@ -125,17 +135,6 @@ fn next_desktops(rx: &Receiver<Event>, what: &str) -> String {
             Ok(Event::Owner(_)) => {}
             Err(_) => panic!("timed out waiting for: {what}"),
         }
-    }
-}
-
-fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(v) = f() {
-            return v;
-        }
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for: {what}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -155,10 +154,7 @@ fn the_start_value_comes_from_get_a_click_goes_out_as_queue_switch_with_the_real
     // the click: output name and the number as a D-Bus double
     client.queue_switch("Virtual-1", 4).expect("send");
     client.queue_switch("DP-2", 6).expect("send");
-    let got = wait_for("two QueueSwitch calls", || {
-        let v = helper.memory.switches.lock().unwrap().clone();
-        (v.len() == 2).then_some(v)
-    });
+    let got = vec![helper.next_switch("the first QueueSwitch"), helper.next_switch("the second QueueSwitch")];
     assert_eq!(got, vec![("Virtual-1".to_string(), 4.0), ("DP-2".to_string(), 6.0)], "in the order they were clicked, never the applet's Screen.name");
 }
 
@@ -184,7 +180,7 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
     let (client, rx) = worker(&d);
     // the worker is up when it has heard that nobody owns the name (its answer to the first question, sent before its `Get`)
     loop {
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        match rx.recv_timeout(GUARD) {
             Ok(Event::Owner(false)) => break,
             Ok(_) => {}
             Err(_) => panic!("the worker did not report that the helper is absent"),
@@ -197,7 +193,7 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
     // the helper dies and a new one (with another value, as after a restart that re-read desktops.json) takes the name
     drop(helper);
     // the worker sees the name go before the new owner takes it
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + GUARD;
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             Ok(Event::Owner(false)) => break,
@@ -215,7 +211,7 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
     };
     assert_eq!(active_cell(&Desktops::parse(&t), "A", 6, Some(0)), Some(5));
     client.queue_switch("A", 2).expect("send");
-    wait_for("QueueSwitch to the new helper", || (!helper2.memory.switches.lock().unwrap().is_empty()).then_some(()));
+    helper2.next_switch("QueueSwitch to the new helper");
 }
 
 /// 100 values in a row while the reply to the worker's `Get` is on its way: every value is shown once, in the order they were set, and the
