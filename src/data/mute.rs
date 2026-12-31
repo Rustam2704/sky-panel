@@ -135,7 +135,8 @@ pub fn osd_call(kind: Kind, after: Pressed) -> (&'static str, i32) {
     let percent = if after.muted { 0 } else { after.percent.unwrap_or(0) as i32 };
     match kind { Kind::Output => ("volumeChanged", percent), Kind::Microphone => ("microphoneVolumeChanged", percent) }
 }
-/// Sent and forgotten, as plasma-pa sends it: the thread that hears the keys does not wait for a plasmashell that hangs.
+/// Sent and forgotten, as plasma-pa sends it: one send that expects no reply, so a plasmashell that hangs is not waited for. It goes
+/// out on the sound worker's thread, which carries the press out; the thread that hears the keys only hands the press over.
 fn osd_message<B: serde::Serialize + zbus::zvariant::DynamicType>(method: &str, body: &B) -> zbus::Result<Message> {
     Message::method_call(OSD_PATH, method)?.destination(OSD_NAME)?.interface(OSD_IFACE)?.with_flags(Flags::NoReplyExpected)?.build(body)
 }
