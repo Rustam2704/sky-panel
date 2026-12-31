@@ -70,7 +70,12 @@ pub struct MenuItem {
 impl MenuItem {
     /// Whether a list of its children shows any row ([`MenuView::is_empty`]: a menu without one is not opened).
     pub fn has_rows(&self) -> bool {
-        self.children.iter().any(|c| c.visible && !c.separator)
+        self.children.iter().any(MenuItem::is_row)
+    }
+
+    /// Whether the list above shows it as an entry.
+    fn is_row(&self) -> bool {
+        self.visible && !self.separator
     }
 }
 
@@ -247,10 +252,11 @@ impl MenuView {
         view
     }
 
+    /// The node at the end of `stack`, or the last one on the way that is still reached: the list of each node must show the next as a row.
     fn node<'a>(root: &'a MenuItem, stack: &[i32]) -> &'a MenuItem {
         let mut cur = root;
         for id in stack {
-            match cur.children.iter().find(|c| c.id == *id) {
+            match cur.children.iter().find(|c| c.id == *id && c.is_row()) {
                 Some(n) => cur = n,
                 None => break,
             }
@@ -273,7 +279,7 @@ impl MenuView {
     /// A `GetLayout(parent)` answer: the children of that node (the whole menu when `parent` is 0, the root). The node itself keeps its id
     /// and its properties, as in the original (`DBusMenuImporter::slotGetLayoutFinished` reads the children only, for the id it asked
     /// with): Qt sends the root of such an answer without any. A menu that changed under the open list keeps the submenu the user is in
-    /// while it still exists.
+    /// while the list above still shows its entry.
     pub fn apply(&mut self, parent: i32, layout: MenuItem) {
         self.awaited.take_if(|(id, _)| *id == parent);
         if parent == 0 {
@@ -282,15 +288,15 @@ impl MenuView {
             n.children = layout.children;
             n.submenu |= !n.children.is_empty();
         }
-        // leave submenus that are gone
+        // leave submenus that are gone or hidden
         while !self.stack.is_empty() && Self::node(&self.root, &self.stack).id != *self.stack.last().unwrap_or(&0) {
             self.leave();
         }
         self.rebuild_rows();
     }
 
-    /// Out of the submenu, by its Back row or because it is gone: the list above starts from its top, and the scroll of the submenu ends
-    /// with it. The caller rebuilds the rows.
+    /// Out of the submenu, by its Back row or because nothing leads to it now: the list above starts from its top, and the scroll of the
+    /// submenu ends with it. The caller rebuilds the rows.
     fn leave(&mut self) {
         self.stack.pop();
         self.scroll = 0.0;
@@ -1090,6 +1096,26 @@ mod tests {
         let at = kept.scroll();
         kept.apply(0, root(Some(sub(rows(200)))));
         assert_eq!((kept.depth(), kept.scroll(), kept.hover()), (1, at, Some(7)));
+    }
+
+    #[test]
+    fn a_submenu_whose_entry_was_hidden_is_left_like_one_that_vanished() {
+        let menu = |outer: bool, inner: bool| {
+            let deep = MenuItem { submenu: true, visible: inner, children: vec![leaf(21, "Deep")], ..leaf(20, "Inner") };
+            let more = MenuItem { submenu: true, visible: outer, children: vec![leaf(11, "First"), deep], ..leaf(10, "More") };
+            MenuItem { children: vec![leaf(2, "Open"), more], ..sample() }
+        };
+        let after = |outer: bool, inner: bool| {
+            let mut v = MenuView::new(menu(true, true));
+            v.set_limit(60);
+            assert_eq!((v.pick(1), v.pick(2)), (Pick::Enter(10), Pick::Enter(20)));
+            assert!(v.scroll_to(10.0));
+            v.apply(0, menu(outer, inner));
+            (v.depth(), v.current().id, v.scroll(), v.row_ids())
+        };
+        assert_eq!(after(true, true), (2, 20, 10.0, vec![None, Some(21)]), "still shown: the list stays");
+        assert_eq!(after(true, false), (1, 10, 0.0, vec![None, Some(11)]));
+        assert_eq!(after(false, true), (0, 0, 0.0, vec![Some(2)]), "nothing leads to the inner one either");
     }
 
     #[test]
