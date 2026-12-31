@@ -151,20 +151,18 @@ pub fn route_from_text(text: &str) -> Route {
     }
 }
 
-/// `counters(iface)`: `(rx bytes, tx bytes)` of `/proc/net/dev`, `(0, 0)` when the interface or the file is missing.
-pub fn counters_from_text(text: &str, iface: &str) -> (i64, i64) {
+/// `counters(iface)`: `(rx bytes, tx bytes)` of `/proc/net/dev`. `None`: no reading, the interface has no row or its row is not
+/// numbers. The original said `(0, 0)` for a missing row, which as a reading makes the next difference the whole counter.
+pub fn counters_from_text(text: &str, iface: &str) -> Option<(i64, i64)> {
     for row in text.lines() {
         let (name, rest) = row.split_once(':').unwrap_or((row, ""));
         if name.trim() == iface {
             let v: Vec<&str> = rest.split_whitespace().collect();
-            // `int(v[0]), int(v[8])`: a short or non-numeric row is an exception the original did not catch; (0, 0) here
-            return match (v.first().and_then(|s| s.parse().ok()), v.get(8).and_then(|s| s.parse().ok())) {
-                (Some(rx), Some(tx)) => (rx, tx),
-                _ => (0, 0),
-            };
+            // `int(v[0]), int(v[8])`: a short or non-numeric row is an exception the original did not catch
+            return Some((v.first()?.parse().ok()?, v.get(8)?.parse().ok()?));
         }
     }
-    (0, 0)
+    None
 }
 
 /// `json.dumps` of a string (`ensure_ascii`).
@@ -287,8 +285,8 @@ pub fn speed_line(content: Option<&str>) -> String {
 pub trait Sources {
     /// `default_route()`. A table that could not be read is an error, not a table without a default route (the original took it for one).
     fn route(&mut self) -> std::io::Result<Route>;
-    /// `counters(iface)`
-    fn counters(&mut self, iface: &str) -> (i64, i64);
+    /// `counters(iface)`; `None`: no reading (see [`counters_from_text`]), the file that cannot be read included.
+    fn counters(&mut self, iface: &str) -> Option<(i64, i64)>;
     /// content of `~/.cache/netq-speed.json`
     fn speed_file(&mut self) -> Option<String>;
     /// content of `/sys/class/net/<iface>/speed`
@@ -333,8 +331,8 @@ impl Sources for FsSources {
         std::fs::read_to_string(self.proc_root.join("net/route")).map(|text| route_from_text(&text))
     }
 
-    fn counters(&mut self, iface: &str) -> (i64, i64) {
-        std::fs::read_to_string(self.proc_root.join("net/dev")).map(|t| counters_from_text(&t, iface)).unwrap_or((0, 0))
+    fn counters(&mut self, iface: &str) -> Option<(i64, i64)> {
+        counters_from_text(&std::fs::read_to_string(self.proc_root.join("net/dev")).ok()?, iface)
     }
 
     fn speed_file(&mut self) -> Option<String> {
@@ -359,7 +357,7 @@ pub struct Engine<P: Probe, L: LinkSource, S: Sources> {
     pub io: S,
     iface: Option<String>,
     gw: Option<String>,
-    /// `(iface, t0, rx, tx)` of the last pass that had an interface
+    /// `(iface, t0, rx, tx)` of the last pass that read the counters: the base of the next rates
     prev: Option<(String, f64, i64, i64)>,
     /// `last_route_check`; `None` = never (the original's `0.0` against a monotonic clock that is hours old)
     last_route_check: Option<f64>,
@@ -404,15 +402,20 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
         let (r, i) = (self.router.summary(t0), self.internet.summary(t0));
         let (mut down, mut up) = (Num::Float(0.0), Num::Float(0.0));
         if let Some(iface) = self.iface.clone() {
-            let (rx, tx) = self.io.counters(&iface);
+            let reading = self.io.counters(&iface);
             if let Some((piface, pt, prx, ptx)) = &self.prev
                 && *piface == iface
             {
                 let span = t0 - pt;
+                // without a reading nothing is known to have come or gone: the rate is 0
+                let (rx, tx) = reading.unwrap_or((*prx, *ptx));
                 down = clamp_rate((rx - prx) as f64 / span);
                 up = clamp_rate((tx - ptx) as f64 / span);
             }
-            self.prev = Some((iface, t0, rx, tx));
+            // and the base stays: the next reading gives the mean of the whole span since the last one
+            if let Some((rx, tx)) = reading {
+                self.prev = Some((iface, t0, rx, tx));
+            }
         }
 
         let link = self.link.state();
@@ -534,7 +537,7 @@ mod tests {
         assert_eq!(speed_path(&env), PathBuf::from("/home/x/.cache/netq-speed.json"));
         let mut io = FsSources { proc_root: dir.join("nothing-here"), sys_root: dir.join("nothing-here"), speed: dir.join("none.json") };
         assert_eq!(io.route().map_err(|e| e.kind()), Err(std::io::ErrorKind::NotFound));
-        assert_eq!((io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), ((0, 0), None, None));
+        assert_eq!((io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), (None, None, None));
     }
 
     #[test]

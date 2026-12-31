@@ -187,7 +187,7 @@ impl Sources for Files {
     fn route(&mut self) -> std::io::Result<Route> {
         Ok(route_from_text(&self.route.borrow()))
     }
-    fn counters(&mut self, iface: &str) -> (i64, i64) {
+    fn counters(&mut self, iface: &str) -> Option<(i64, i64)> {
         counters_from_text(&self.netdev.borrow(), iface)
     }
     fn speed_file(&mut self) -> Option<String> {

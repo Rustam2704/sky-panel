@@ -48,6 +48,7 @@ struct Bench {
 }
 
 const ROUTE_HEAD: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n";
+const DEV_HEAD: &str = "Inter-|   Receive |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n";
 /// `192.168.1.1` and `192.168.5.1` as the kernel prints them
 const GW1: &str = "0101A8C0";
 const GW5: &str = "0105A8C0";
@@ -71,6 +72,10 @@ impl Bench {
 
     fn route(&self, iface: &str, gateway: &str) {
         self.put("net/route", Some(&format!("{ROUTE_HEAD}{iface}\t00000000\t{gateway}\t0003\t0\t0\t600\t00000000\n")));
+    }
+
+    fn counters(&self, iface: &str, rx: i64, tx: i64) {
+        self.put("net/dev", Some(&format!("{DEV_HEAD}    lo: 100 5 0 0 0 0 0 0 200 5 0 0 0 0 0 0\n{iface}: {rx} 10 0 0 0 0 0 0 {tx} 10 0 0 0 0 0 0\n")));
     }
 
     /// One pass, with what the router probe and the internet probe were told in it.
@@ -123,5 +128,45 @@ fn a_route_table_without_a_default_route_is_no_network() {
         let (f, router, internet) = b.pass(1006.0);
         assert_eq!((path(&f), f.verdict.as_str(), &f.ping), ((None, None), "No network connection", &PingView::Off), "{name}");
         assert_eq!((router, internet), (vec![(None, 5, true)], vec![(None, 1, true)]), "{name}");
+    }
+}
+
+/// The rates of the tooltip's last line.
+fn rates(f: &Frame) -> &str {
+    f.tooltip.lines().find_map(|l| l.strip_prefix("Interface: wlan0   ")).expect("the interface line")
+}
+
+/// The ways the counters give no reading: the file cannot be read, the interface has no row, its row is not numbers.
+const NO_READING: [(&str, Option<&str>); 3] = [("no-file", None), ("no-row", Some("    lo: 100 5 0 0 0 0 0 0 200 5 0 0 0 0 0 0\n")), ("bad-row", Some("wlan0: 1000 10\n"))];
+
+#[test]
+fn a_pass_without_the_counters_shows_no_rate_and_the_next_one_the_mean_since_the_last_reading() {
+    for (name, table) in NO_READING {
+        let mut b = Bench::new(name);
+        b.route("wlan0", GW1);
+        b.counters("wlan0", 50_000_000_000, 7_000_000_000);
+        b.pass(1000.0);
+        b.put("net/dev", table);
+        let (failed, _, _) = b.pass(1001.0);
+        b.counters("wlan0", 50_000_000_000 + 8192, 7_000_000_000 + 4096);
+        let (next, _, _) = b.pass(1002.0);
+        assert_eq!((rates(&failed), rates(&next)), ("\u{2193} 0 B/s   \u{2191} 0 B/s", "\u{2193} 4 KB/s   \u{2191} 2 KB/s"), "{name}");
+    }
+}
+
+#[test]
+fn the_first_reading_after_passes_without_one_is_a_base_and_no_rate() {
+    for (name, table) in NO_READING {
+        let mut b = Bench::new(&format!("first-{name}"));
+        b.route("wlan0", GW1);
+        if table.is_some() {
+            b.put("net/dev", table);
+        }
+        b.pass(1000.0);
+        b.counters("wlan0", 50_000_000_000, 7_000_000_000);
+        let (first, _, _) = b.pass(1001.0);
+        b.counters("wlan0", 50_000_000_000 + 4096, 7_000_000_000 + 2048);
+        let (second, _, _) = b.pass(1002.0);
+        assert_eq!((rates(&first), rates(&second)), ("\u{2193} 0 B/s   \u{2191} 0 B/s", "\u{2193} 4 KB/s   \u{2191} 2 KB/s"), "{name}");
     }
 }

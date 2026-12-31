@@ -14,7 +14,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::Value as J;
-use sky_panel::data::netq::{Art, Engine, LinkSource, NetColors, Route, Sources, Tone, colour, counters_from_text, fmt, line, link_markup, rate, route_from_text};
+use sky_panel::data::netq::{Art, Engine, FsSources, LinkSource, NetColors, Route, Sources, Tone, colour, counters_from_text, fmt, line, link_markup, rate, route_from_text};
 use sky_panel::data::nm::{Kind, Link, LinkProbe, LinkState, NmError, SignalSource, link_kind, split_fields, wired_speed_text, wireless_level};
 use sky_panel::data::ping::{Num, Probe, Samples, Summary};
 use sky_panel::items::ping::PingArt;
@@ -314,9 +314,21 @@ fn pinger_summary_counters_and_default_route() {
     }
     let c = by("counters");
     let text = s(&c["input"]["/proc/net/dev"]);
+    let nowhere = Path::new(env!("CARGO_TARGET_TMPDIR")).join("netq-fixtures-no-such-folder");
+    let mut missing = FsSources { proc_root: nowhere.clone(), sys_root: nowhere.clone(), speed: nowhere };
     for (iface, want) in c["expected"]["rx_tx"].as_object().expect("rx_tx") {
-        let got = if iface == "file-missing" { (0, 0) } else { counters_from_text(text, iface) };
-        assert_eq!(got, (want[0].as_i64().expect("rx"), want[1].as_i64().expect("tx")), "{iface}");
+        let want = (want[0].as_i64().expect("rx"), want[1].as_i64().expect("tx"));
+        // the original's (0, 0) for an interface without a row or a file that is not there is «no reading» here: taken for a reading,
+        // it made the next pass show the whole counter as one second of traffic
+        let ours = match iface.as_str() {
+            "" | "nope" | "file-missing" => {
+                assert_eq!(want, (0, 0), "{iface}");
+                None
+            }
+            _ => Some(want),
+        };
+        let got = if iface == "file-missing" { missing.counters("wlan0") } else { counters_from_text(text, iface) };
+        assert_eq!(got, ours, "{iface}");
     }
     let c = by("default_route");
     let (iface, gw) = route_from_text(s(&c["input"]["/proc/net/route"]));
@@ -565,7 +577,7 @@ impl Sources for ScriptedSources {
     fn route(&mut self) -> std::io::Result<Route> {
         Ok(self.route.borrow().clone())
     }
-    fn counters(&mut self, iface: &str) -> (i64, i64) {
+    fn counters(&mut self, iface: &str) -> Option<(i64, i64)> {
         counters_from_text(&self.netdev.borrow(), iface)
     }
     fn speed_file(&mut self) -> Option<String> {
