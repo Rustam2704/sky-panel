@@ -158,6 +158,22 @@ struct Live {
     end: mpsc::Sender<()>,
 }
 
+/// Says by its drop that a thread has ended: the fake leaves one in [`THREAD_END`] of the thread it is about to kill.
+struct ThreadEnd(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
+
+thread_local! {
+    /// The destructor of a thread's value runs when the thread exits: after the thread's closure, and with it the receiver of the
+    /// job queue, has been dropped by the unwinding.
+    static THREAD_END: std::cell::RefCell<Option<ThreadEnd>> = const { std::cell::RefCell::new(None) };
+}
+
 /// One GetSecrets answer of the fake: (name, key) pairs, or the bus error.
 type FakeSecrets = Result<Vec<(&'static str, &'static str)>, String>;
 
@@ -178,6 +194,8 @@ struct Fake {
     block_ok: bool,
     /// the first action panics (the executor's thread dies)
     panic_first: bool,
+    /// set, and its event sent, when the thread of that panic has ended
+    executor_gone: Arc<(Mutex<bool>, Condvar)>,
     /// the scan requests that reached the fake, and the event of each one
     scans_seen: (Mutex<usize>, Condvar),
     /// when set, a scan request is answered only after `release_scans`
@@ -217,6 +235,7 @@ impl Fake {
             block_first: false,
             block_ok: false,
             panic_first: false,
+            executor_gone: Arc::new((Mutex::new(false), Condvar::new())),
             scans_seen: (Mutex::new(0), Condvar::new()),
             hold_scans: false,
             refuse_scans: 0,
@@ -343,6 +362,13 @@ impl Fake {
         let (seen, _) = self.reads_seen.1.wait_timeout_while(seen, Duration::from_secs(10), |seen| !seen.contains(&age)).unwrap();
         assert!(seen.contains(&age), "no read answered with last_scan_ms {age}: {seen:?}");
     }
+    /// Block until the executor's thread has ended after the panic; the bound only turns a hang into a failure.
+    fn wait_executor_gone(&self) {
+        let gone = self.executor_gone.0.lock().unwrap();
+        let (gone, waited) = self.executor_gone.1.wait_timeout_while(gone, Duration::from_secs(10), |gone| !*gone).unwrap();
+        drop(gone);
+        assert!(!waited.timed_out(), "the executor's thread did not end");
+    }
     fn release_scans(&self) {
         *self.scans_released.0.lock().unwrap() = true;
         self.scans_released.1.notify_all();
@@ -376,6 +402,7 @@ impl NmBus for Fake {
         drop(actions);
         self.acted.notify_all();
         if self.panic_first && first {
+            THREAD_END.set(Some(ThreadEnd(self.executor_gone.clone())));
             panic!("the fake bus dies in its first call");
         }
         if scan {
@@ -2477,7 +2504,7 @@ fn a_command_that_cannot_be_sent_is_not_left_connecting() {
     let rows = wait_for(&handle, |s| s.rows.len() == 3);
     handle.command(WifiCommand::Activate { key: row_named(&rows, "Beta").key.clone() });
     wait_actions(&fake, 1);
-    std::thread::sleep(Duration::from_millis(100));
+    fake.wait_executor_gone();
     handle.command(WifiCommand::Activate { key: row_named(&rows, "Alpha").key.clone() });
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && matches!(r.state, WifiState::Failed(_))));
     assert_ne!(row_named(&s, "Alpha").state, WifiState::Connecting);
