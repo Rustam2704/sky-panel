@@ -1064,7 +1064,16 @@ impl Worker {
         self.know(|raw| raw.devices.iter().any(|d| d.interface == ifname));
         let Some(device) = self.raw.devices.iter().find(|d| d.interface == ifname).map(|d| (d.path.clone(), d.state)) else { return };
         let (device, read_state) = device;
-        if !(40..=60).contains(&self.device_states.get(&device).copied().unwrap_or(read_state)) {
+        // the fact names only the interface: one said of the network before may be handled after the command for the next. The command
+        // cleared the device's state, and NetworkManager announces prepare and config before it hands the network to wpa_supplicant:
+        // while the device has an attempt, only a signal since its command says that the device is in an activation. The read's state
+        // is the word for an activation nobody asked for here (the panel started in the middle of it).
+        let state = match self.device_states.get(&device) {
+            Some(state) => *state,
+            None if self.attempts.contains_key(&device) => return,
+            None => read_state,
+        };
+        if !(40..=60).contains(&state) {
             return;
         }
         let Some((active, profile)) = self.tracked.get(&device).cloned().or_else(|| self.bus.activating(&device).ok().flatten()) else { return };

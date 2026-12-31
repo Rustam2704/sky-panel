@@ -1928,6 +1928,44 @@ fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
     wait_actions(&fake, 2);
 }
 
+/// wpa_supplicant refuses Alpha's password while the user starts Beta: the refusal, which names only the interface, is handled after
+/// the command. Until a signal puts the device into an activation of the new attempt it is the network's before it, whatever the last
+/// read says and whatever NetworkManager activates by now: Beta is neither ended nor blocked and goes on connecting.
+#[test]
+fn a_refusal_of_the_network_before_is_not_charged_to_the_one_just_started() {
+    let mut before = sae_beta();
+    before.devices[0].state = 50;
+    before.actives.push(NmActive { path: "/A/alpha".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    // the panel was started in the middle of Alpha's activation and knows it from its read only, or saw it begin
+    for seen in [false, true] {
+        let fake = Arc::new(Fake::new(if seen { sae_beta() } else { before.clone() }));
+        let handle = Menu::with_timeout(&fake, Duration::from_secs(30));
+        handle.set_menu(MenuState::Open);
+        if seen {
+            wait_for(&handle, |s| s.rows.len() == 3);
+            fake.state(before.clone(), 40, 30, 0);
+            fake.state(before.clone(), 50, 40, 0);
+            fake.wait_events_handled();
+        }
+        let s = wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && r.state == WifiState::Connecting));
+        // NetworkManager turns to Beta with the call; no signal of it has come yet
+        *fake.data.lock().unwrap() = beta_going(50);
+        handle.command(WifiCommand::Activate { key: row_named(&s, "Beta").key.clone() });
+        wait_actions(&fake, 1);
+        fake.wpa(WpaFact::PskMismatch);
+        fake.wait_events_handled();
+        // the calls go out in the order they were issued: whatever the refusal had caused would stand before this one
+        handle.command(WifiCommand::SetWireless(true));
+        wait_actions(&fake, 2);
+        let actions = fake.actions();
+        assert!(matches!(&actions[..], [NmAction::Activate { .. }, NmAction::SetWireless(true)]), "seen {seen}: {actions:?}");
+        // the filter comes after all of it: the snapshot that follows it shows what the refusal left
+        handle.set_filter("Beta".into());
+        let s = wait_for(&handle, |s| s.rows.len() == 1);
+        assert_eq!((&row_named(&s, "Beta").state, &s.last_failure), (&WifiState::Connecting, &None), "seen {seen}");
+    }
+}
+
 /// The failure of a saved profile whose key never worked is refused, but nothing is blocked (its key may simply be new).
 #[test]
 fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
