@@ -1407,7 +1407,10 @@ impl App {
         }
     }
 
-    /// [`App::dock_apply`] without the final `dock_changed` (the caller is inside it).
+    /// [`App::dock_apply`] without the final `dock_changed` (the caller is inside it). One path re-enters it all the same: a repaint of
+    /// the list that cannot be sent closes the list ([`App::dock_win_unsent`] → [`App::dock_win_done`]), and that end calls
+    /// `dock_changed`, so from inside `dock_refresh` a second, nested pass runs. It ends after that one level: the inner pass finds no
+    /// list and returns nothing for it.
     fn dock_apply_quiet(&mut self, target: &TargetId, acts: Vec<Act>) {
         for act in acts {
             match act {
