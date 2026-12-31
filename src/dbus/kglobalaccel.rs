@@ -425,8 +425,11 @@ fn hand_back(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &m
     held.holding = false;
 }
 
-/// A connection for the calls of a stop or a change of the keys: the 2 s method timeout of the other short commands, so a
-/// kglobalacceld that does not answer cannot hold the caller (the panel's event loop in `Drop`) for longer; the record stays.
+/// A connection for the calls of a stop or a change of the keys, with the 2 s method timeout of the other short commands. The limit
+/// is per call and a stop makes several: a kglobalacceld that does not answer holds the caller (the panel's event loop in `Drop`)
+/// for 2 s at each of them; the record stays. Before its calls the caller also waits for the lock of the keys (`Duty::lock`, taken
+/// in `apply`), which a registration in progress holds over calls on the listener's connection, up to 25 s each
+/// (`dbus::CALL_TIMEOUT`).
 pub fn connect_session_short() -> zbus::Result<Connection> {
     super::connect_with_timeout(&zbus::address::Address::session()?, std::time::Duration::from_secs(2))
 }
@@ -550,7 +553,7 @@ pub fn set_inactive_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String
 /// Where a key press goes: in the panel a calloop channel sender, in tests a std channel.
 pub type Emit = Box<dyn Fn(&'static Binding) + Send>;
 
-/// The running worker (its listener has no method timeout; the changes of the keys and the stop use `connect_short`). Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
+/// The running worker (its listener's connection has the session's default method timeout, 25 s per call; the changes of the keys and the stop use `connect_short`). Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
 pub struct Shortcuts {
     _thread: JoinHandle<()>,
     connect_short: fn() -> zbus::Result<Connection>,

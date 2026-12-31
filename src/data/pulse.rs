@@ -14,7 +14,9 @@
 //! `get_source_output_info_list`, the same alias names, resolved by the server exactly as `pactl` does), all asked together and
 //! combined into one [`AudioState`]. The batching ([`Scheduler`]) is the original's, branch for branch.
 //!
-//! * No `pactl` child, no 3 s query timeout (a server that does not answer leaves the last picture; its death is an event).
+//! * No `pactl` child and no query timeout of the worker's own (the original's was 3 s). A question the server leaves unanswered is
+//!   given up by libpulse after about 30 s: until then the last picture stays, then the round ends with failed queries, which is
+//!   "unavailable" with an unknown recording flag; the connection stays. The server's death is an event.
 //! * Loss: the context state callback (`Failed` / `Terminated`) is the event. The picture changes to "unavailable" at once (the
 //!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once if the connection has served,
 //!   that is, its first round of answers was published. A connection lost before that is a failed attempt like one that never
@@ -103,9 +105,10 @@ pub struct AudioState {
     pub mic_muted: bool,
     pub recording: Recording,
     /// The generation of the server's device set: one more each time a device came or went or the server's defaults changed
-    /// (the subscription's `Msg::Event` with `devices`), and on each new connection (a new server is a new set). Counted by the
-    /// worker across connections, 0 while it has never been connected; [`state_of`] leaves it 0 and `serve` stamps it. The
-    /// sound menu reads its device lists again when it moves: this state is the one way from the subscription to the menu.
+    /// (the subscription's `Msg::Event` with `devices`), and on each new connection (a new server is a new set). The worker's count
+    /// goes on across connections, but the state shows it only while there is one: it is 0 before the first connection and again
+    /// after each loss ([`AudioState::unavailable`]). [`state_of`] leaves it 0 and `serve` stamps it. The sound menu reads its
+    /// device lists again when it moves: this state is the one way from the subscription to the menu.
     pub devices: u64,
     /// The number of the connection to the server this state was read from, 0 while there is none; stamped by `serve` as
     /// `devices` is. A new non-zero number is a new or restarted server (or a new panel): what was loaded into the server has
@@ -365,8 +368,11 @@ struct Conn {
     source: String,
     /// Mute commands sent on this connection so far, and the count after the last one sent to each device. The server
     /// answers in the order it was asked: an info reply to a query sent before a device's last mute command shows the
-    /// device as it was before that command; the machine already holds the commanded value, and that old reply read as
-    /// "someone unmuted it" would end the mode. Such a reply is dropped: the command's own change event brings a fresh one.
+    /// device as it was before that command. Such a reply is dropped: the command's own change event brings a fresh one.
+    /// One that differs from the command would be no news of the mute to the machine anyway, which holds the command as owed
+    /// until an answer shows it (`mute.rs`, `Known`). One that equals it by chance would do harm: after mute, unmute and mute
+    /// again a reply asked before the last command can say "muted" and would settle what is owed too early, and the next
+    /// "not muted" would then end the mode.
     sets: u64,
     last_set: std::collections::HashMap<(Kind, u32), u64>,
     /// The outcomes of the pressed mute keys whose question is on its way, by the number of the question. They live here and not
