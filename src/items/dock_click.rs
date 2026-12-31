@@ -114,23 +114,33 @@ pub fn tray_item_of_launcher(
 }
 
 /// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = an indicator without a window).
-/// `selected` is `selectedSlot`; it is set to the slot (`:140`). `start_without_window` = the instance has a `startWithoutWindow` (the
-/// Telegram indicator). Unlike the original, such a click never goes to a row: Telegram's main window is kept out of the task list, so
-/// the rows are only its other windows (a call, the media viewer), and with a call open the click reached the call and never the chats
-/// (28.12.2026). Those windows are in the indicator's hover list.
+/// `start_without_window` = the instance has a `startWithoutWindow` (the Telegram indicator).
+///
+/// No slot, or a slot whose row is gone: the instance's `startWithoutWindow`, else nothing, with or without Ctrl/Shift (`force_new`), and
+/// `selected` (`selectedSlot`) stays as it was. A slot with a row is selected (`:140`), whatever the click then asks for. Ctrl/Shift asks
+/// for a new instance of the row's application, on the Telegram indicator too. Unlike the original, a plain click on the Telegram
+/// indicator never goes to its row: Telegram's main window is kept out of the task list, so the rows are only its other windows (a call,
+/// the media viewer), and with a call open the click reached the call and never the chats (28.12.2026). Those windows are in the
+/// indicator's hover list. On any other instance a plain click goes to the windows of the row.
 pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, slot: Option<&Key>, force_new: bool, start_without_window: bool) -> Option<Request> {
+    // `if (!slot) return` (:135), after the `startWithoutWindow` of an instance that has one (:136)
+    let Some(row) = slot.and_then(|key| rows.iter().find(|r| &r.key == key)) else {
+        return start_without_window.then_some(Request::StartWithoutWindow);
+    };
+    // `selectedSlot = slot` (:140); a group parent that was not selected is the callLater branch (:136-139), run at once
+    *selected = Some(row.key.clone());
+    let new_instance = || Some(Request::NewInstance { url: row.launcher_url.clone() });
+    // `if (forceNew || (slot.isLauncher && !wins.length)) requestNewInstance` (:142-144), in two steps: the Telegram indicator's plain
+    // click stands between them
+    if force_new {
+        return new_instance();
+    }
     if start_without_window {
         return Some(Request::StartWithoutWindow);
     }
-    // `if (!slot) return` (:135)
-    let key = slot?;
-    let row = rows.iter().find(|r| &r.key == key)?;
-    // `selectedSlot = slot` (:140); a group parent that was not selected is the callLater branch (:136-139), run at once
-    *selected = Some(key.clone());
     let wins = windows_of(rows, row.index, Some(row.index), desktop_ids);
-    // `if (forceNew || (slot.isLauncher && !wins.length)) requestNewInstance` (:142-144)
-    if force_new || (row.is_launcher && wins.is_empty()) {
-        return Some(Request::NewInstance { url: row.launcher_url.clone() });
+    if row.is_launcher && wins.is_empty() {
+        return new_instance();
     }
     // `else if (!wins.length) return` (:145)
     if wins.is_empty() {
@@ -539,18 +549,52 @@ mod tests {
     }
 
     #[test]
-    fn a_click_selects_the_slot_and_a_missing_slot_asks_for_the_telegram_start_only_when_the_instance_has_one() {
+    fn a_click_selects_its_slot_and_a_click_without_a_slot_asks_for_nothing_and_keeps_the_selection() {
         let rows = vec![group(0, "kitty", &[(false, false), (false, false)])];
         let mut selected = None;
         click_slot(&rows, &[], &mut selected, Some(&rows[0].key), false, false);
         assert_eq!(selected.as_deref(), Some("w:0"));
-        assert_eq!(click_slot(&rows, &[], &mut selected, None, false, true), Some(Request::StartWithoutWindow));
         assert_eq!(click_slot(&rows, &[], &mut selected, None, false, false), None);
-        // a call window has a row, the main window has none: the click is still the main window's
-        for active in [false, true] {
-            let call = win(0, "org.telegram.desktop", active, false);
-            let asked = click_slot(std::slice::from_ref(&call), &[], &mut selected, Some(&call.key), false, true);
-            assert_eq!(asked, Some(Request::StartWithoutWindow), "call active: {active}");
+        assert_eq!(selected.as_deref(), Some("w:0"));
+    }
+
+    /// A click on Telegram's icon: what it asks for, and the slot that is selected afterwards.
+    fn telegram_click(rows: &[TopRow], slot: Option<&str>, selected: Option<&str>, force_new: bool) -> (Option<Request>, Option<Key>) {
+        let mut selected = selected.map(Key::from);
+        let asked = click_slot(rows, &[], &mut selected, slot.map(Key::from).as_ref(), force_new, true);
+        (asked, selected)
+    }
+
+    // Telegram's rows are its other windows, here two calls: the click is still the chats', whichever row it stands on
+    #[test]
+    fn a_click_on_telegrams_icon_with_a_row_selects_the_row_and_asks_for_the_toggle() {
+        let rows = [win(0, "org.telegram.desktop", false, false), win(1, "org.telegram.desktop", true, false)];
+        for row in &rows {
+            for before in [None, Some("x")] {
+                assert_eq!(telegram_click(&rows, Some(&row.key), before, false), (Some(Request::StartWithoutWindow), Some(row.key.clone())), "active: {}, selected before: {before:?}", row.active);
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_or_shift_on_telegrams_icon_with_a_row_selects_the_row_and_starts_a_new_instance() {
+        let rows = [win(0, "kitty", false, false), win(1, "org.telegram.desktop", true, false)];
+        let new_instance = Request::NewInstance { url: "applications:org.telegram.desktop.desktop".into() };
+        for before in [None, Some("x")] {
+            assert_eq!(telegram_click(&rows, Some("w:1"), before, true), (Some(new_instance.clone()), Some("w:1".into())), "selected before: {before:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_telegrams_icon_without_a_row_asks_for_the_toggle_with_ctrl_or_shift_too_and_keeps_the_selection() {
+        let rows = [win(0, "org.telegram.desktop", false, false)];
+        for slot in [None, Some("gone")] {
+            for force_new in [false, true] {
+                for before in [None, Some("x")] {
+                    let wanted = (Some(Request::StartWithoutWindow), before.map(Key::from));
+                    assert_eq!(telegram_click(&rows, slot, before, force_new), wanted, "slot: {slot:?}, force_new: {force_new}");
+                }
+            }
         }
     }
 
