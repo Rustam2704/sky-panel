@@ -287,7 +287,9 @@ pub struct TrayCtl {
     pending_menu: Option<PendingMenu>,
     /// the menu the latest press on a panel closed: the click of that press on the icon the menu hung from only closes it
     pressed_shut: Option<(String, u32, MenuParent)>,
-    /// the item whose `Activate` was asked last and where it was clicked: its menu opens there if it refuses
+    /// the item whose `Activate` the latest click asked for and where that was: its menu opens there if it refuses. It ends with that
+    /// refusal ([`TrayCtl::take_origin`]) or with what the person does next on the tray: a click on any item, a press on a panel, the
+    /// grid opened. An answer that comes later opens no menu over what was done since
     last_origin: Option<(String, Origin)>,
     /// an item's picture changed (a new icon or overlay, another status) since the grid was last repainted
     dirty: bool,
@@ -374,9 +376,14 @@ impl TrayCtl {
         self.grid.is_some()
     }
 
-    /// The panel and place of the click that asked `key` to activate; `None` when another item was clicked since.
+    /// The panel and place of the click that asked `key` to activate; `None` when the tray was clicked or pressed since.
     pub fn origin_of(&self, key: &str) -> Option<Origin> {
         self.last_origin.as_ref().filter(|(k, _)| k == key).map(|(_, origin)| *origin)
+    }
+
+    /// The failed `Activate` of `key` takes the place of its click: one click, one menu.
+    fn take_origin(&mut self, key: &str) -> Option<Origin> {
+        self.last_origin.take_if(|(k, _)| k == key).map(|(_, origin)| origin)
     }
 
     pub fn owns(&self, surface: &WlSurface) -> bool {
@@ -538,9 +545,7 @@ impl TrayCtl {
             log::warn("tray-popup-unavailable", &[("reason", "no xdg_wm_base")]);
             return false;
         };
-        // a menu left from a failed activation hangs from the panel: it goes before the grid opens (one popup at a time)
-        self.close_menu("grid-opened");
-        self.pending_menu = None;
+        self.make_way_for_grid();
         let grid = Grid::open(&keys);
         let (w, h) = grid.size();
         let size = (w.ceil() as u32, h.ceil() as u32);
@@ -556,6 +561,14 @@ impl TrayCtl {
         log::info("tray-popup", &[("state", "open"), ("panel", &panel.to_string()), ("cells", &keys.len().to_string()), ("size", &format!("{}x{}", size.0, size.1)), ("at", &format!("{},{}", place.anchor_rect.0, geometry::HEIGHT))]);
         self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, wheel: Wheel::default() });
         true
+    }
+
+    /// What the clicks before it left does not outlive the opening of the grid.
+    fn make_way_for_grid(&mut self) {
+        // a menu left from a failed activation hangs from the panel: it goes before the grid opens (one popup at a time)
+        self.close_menu("grid-opened");
+        self.pending_menu = None;
+        self.last_origin = None;
     }
 
     /// Close the menu and the grid (the child first: the protocol destroys the topmost popup first).
@@ -576,6 +589,7 @@ impl TrayCtl {
     /// another program. `on_open_chevron`: the press is on the chevron of the open grid, whose click closes it (`tray_click`):
     /// closed here, the same click would open it again.
     pub fn panel_press(&mut self, on_open_chevron: bool) -> Outcome {
+        self.last_origin = None;
         self.pressed_shut = self.menu.as_ref().map(|m| (m.key.clone(), m.panel, m.parent.clone()));
         if on_open_chevron {
             return Outcome::default();
@@ -843,25 +857,32 @@ impl TrayCtl {
 
     /// The same action path serves a popup cell and an inline SNI view.
     fn click_item(&mut self, env: &mut Env<'_>, key: &str, button: Button, cx: i32, cy: i32, panel: u32, parent: MenuParent, place: Place, close_grid: bool) -> Outcome {
-        let Some(item) = self.items.get(key) else { return Outcome::default() };
+        let Some(action) = self.click_asks(key, button, panel, parent, place) else { return Outcome::default() };
+        let panel_surface = env.panel_surface(panel);
+        self.request_token(env, Then::Act { key: key.to_string(), action, x: cx, y: cy }, panel_surface);
+        if close_grid { self.close_grid("activated") } else { Outcome::default() }
+    }
+
+    /// What a click on an item asks for: the action to send to its program, or `None` when the item is gone or its menu was asked for here.
+    fn click_asks(&mut self, key: &str, button: Button, panel: u32, parent: MenuParent, place: Place) -> Option<Action> {
+        let item = self.items.get(key)?;
         let menu_path = item.menu.clone();
         let item_is_menu = item.item_is_menu;
+        self.last_origin = None;
         log::info("tray-click", &[("item", &item.id), ("key", key), ("button", button.as_str())]);
         let wants_menu = button == Button::Right || (button == Button::Left && item_is_menu);
         if wants_menu && let Some(path) = menu_path {
             self.request_menu(key, &path, panel, parent);
-            return Outcome::default();
+            return None;
         }
         let action = match (button, wants_menu) {
             (_, true) => Action::ContextMenu,
             _ => Action::Activate,
         };
-        let panel_surface = env.panel_surface(panel);
         if action == Action::Activate {
             self.last_origin = Some((key.to_string(), Origin { panel, place }));
         }
-        self.request_token(env, Then::Act { key: key.to_string(), action, x: cx, y: cy }, panel_surface);
-        if close_grid { self.close_grid("activated") } else { Outcome::default() }
+        Some(action)
     }
 
     pub fn inline_click(&mut self, env: &mut Env<'_>, id: &str, panel: u32, layer: &ZwlrLayerSurfaceV1, scale120: u32, slot: Rect, button: Button) {
@@ -1027,7 +1048,7 @@ impl TrayCtl {
     /// apps using libappindicator" (`systemtray.cpp` `activate`, the single-shot `activateResult` connection). The grid closed with the
     /// click, so the menu hangs from the panel under the chevron, where the grid was (deviation M-RV-F2-1).
     pub fn activate_failed(&mut self, env: &mut Env<'_>, key: &str, x: i32, y: i32, layer: &ZwlrLayerSurfaceV1, scale120: u32) {
-        let Some(origin) = self.origin_of(key) else { return };
+        let Some(origin) = self.take_origin(key) else { return };
         log::info("tray-activate-failed", &[("key", key)]);
         self.open_context_menu(env, key, x, y, origin.panel, MenuParent::Panel { layer: layer.clone(), scale120, place: origin.place });
     }
@@ -1427,6 +1448,57 @@ mod tests {
         }
         t.menu_not_read("b", Some(2));
         assert!(t.pending_menu.is_none());
+    }
+
+    /// Two items with menus on the tray, «a» just clicked with the left button on panel 1.
+    fn a_activated() -> TrayCtl {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        for key in ["a", "b"] {
+            t.host_event(HostEvent::Item(Box::new(ItemData { key: key.into(), id: key.into(), menu: Some("/menu".into()), ..ItemData::default() })));
+        }
+        assert_eq!(click(&mut t, "a", Button::Left), Some(Action::Activate));
+        assert_eq!(t.origin_of("a"), Some(Origin { panel: 1, place: under_bar(SLOT) }));
+        t
+    }
+
+    const SLOT: Rect = Rect { x: 10.0, y: 0.0, w: 20.0, h: 24.0 };
+
+    fn click(t: &mut TrayCtl, key: &str, button: Button) -> Option<Action> {
+        t.click_asks(key, button, 1, MenuParent::Cell(1), under_bar(SLOT))
+    }
+
+    // a program may answer `Activate` with an error seconds after the click, when another item's menu is awaited or open
+    #[test]
+    fn a_late_failure_of_one_item_leaves_the_menu_asked_for_on_another() {
+        let mut t = a_activated();
+        assert_eq!(click(&mut t, "b", Button::Right), None, "a menu, no action");
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(1), request: 1, asked: Instant::now(), empty: false });
+        assert_eq!(t.origin_of("a"), None);
+        assert_eq!(t.take_origin("a"), None, "the failure of a has no place to open a menu at");
+        assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn the_menu_of_a_failed_activation_opens_once() {
+        let mut t = a_activated();
+        assert_eq!(t.take_origin("b"), None, "the failure of another item");
+        assert_eq!(t.take_origin("a"), Some(Origin { panel: 1, place: under_bar(SLOT) }));
+        assert_eq!(t.take_origin("a"), None, "the click had its menu");
+    }
+
+    #[test]
+    fn the_place_of_a_click_ends_with_the_next_click_press_or_opening_of_the_grid() {
+        let after = |next: &dyn Fn(&mut TrayCtl)| {
+            let mut t = a_activated();
+            next(&mut t);
+            (t.origin_of("a").is_some(), t.origin_of("b").is_some())
+        };
+        assert_eq!(after(&|t| { click(t, "a", Button::Right); }), (false, false), "the menu of the same item");
+        assert_eq!(after(&|t| { click(t, "b", Button::Left); }), (false, true), "another item activated");
+        assert_eq!(after(&|t| { click(t, "a", Button::Left); }), (true, false), "the same item again: the place of the new click");
+        assert_eq!(after(&|t| { t.panel_press(false); }), (false, false), "a press on a panel");
+        assert_eq!(after(&|t| { t.panel_press(true); }), (false, false), "a press on the chevron of the open grid");
+        assert_eq!(after(&|t| t.make_way_for_grid()), (false, false), "the grid opened");
     }
 
     #[test]
