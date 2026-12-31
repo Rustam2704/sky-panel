@@ -209,6 +209,9 @@ enum Message {
     /// their own.
     SubscriberEnded(u64, String),
     Done { what: Did, result: Result<(), String> },
+    /// [`BtHandle::settled`]: the sender is answered when no action is in flight.
+    #[cfg(test)]
+    Settled(mpsc::Sender<()>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,7 +242,7 @@ impl BtHandle {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, connect: Box::new(connect), gone: worker_gone, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscription: 0, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
+            Ok(bus) => Worker { bus, connect: Box::new(connect), gone: worker_gone, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscription: 0, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false, #[cfg(test)] in_flight: 0, #[cfg(test)] settled: Vec::new() }.run(rx),
             Err(error) => bus_failed(&error, &worker_latest, &worker_gone, &*wake),
         });
         BtHandle { tx, latest, gone }
@@ -260,6 +263,16 @@ impl BtHandle {
 
     pub fn set_visible(&self, visible: bool) {
         let _ = self.tx.send(Message::Visible(visible));
+    }
+
+    /// The receiver gets `()` when every message sent before this question is handled, every action those messages started has reached
+    /// the bus and its answer is handled, and the snapshot of that state is published. The signals of a subscription come to the model
+    /// through a thread of their own: the question does not order them.
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> mpsc::Receiver<()> {
+        let (asker, answer) = mpsc::channel();
+        let _ = self.tx.send(Message::Settled(asker));
+        answer
     }
 }
 
@@ -309,6 +322,12 @@ struct Worker {
     /// The pairing agent is registered on the connection of the newest subscription.
     agent: bool,
     scan_until: Option<Instant>,
+    /// Calls of [`Self::spawn`] whose `Done` is not handled yet.
+    #[cfg(test)]
+    in_flight: usize,
+    /// The askers of [`BtHandle::settled`] that wait.
+    #[cfg(test)]
+    settled: Vec<mpsc::Sender<()>>,
 }
 
 impl Worker {
@@ -330,6 +349,13 @@ impl Worker {
             // what is shown is listened to: with no subscription alive nothing is read, and the read is made when the next one comes
             if self.changed && self.visible && self.subscriber_active { self.read(); }
             self.publish();
+            // after the publishing: an asker is answered when the snapshot of this state is there
+            #[cfg(test)]
+            {
+                if self.in_flight == 0 {
+                    for asker in self.settled.drain(..) { let _ = asker.send(()); }
+                }
+            }
         }
     }
 
@@ -404,7 +430,11 @@ impl Worker {
         }
     }
 
-    fn spawn(&self, what: Did, actions: Vec<BtAction>) {
+    fn spawn(&mut self, what: Did, actions: Vec<BtAction>) {
+        #[cfg(test)]
+        {
+            self.in_flight += 1;
+        }
         let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
         thread::spawn(move || {
             let mut result = Ok(());
@@ -488,6 +518,10 @@ impl Worker {
                 self.prompt = None;
             }
             Message::Done { what, result } => {
+                #[cfg(test)]
+                {
+                    self.in_flight -= 1;
+                }
                 self.changed = true;
                 if let Did::Power(asked) = what {
                     self.power_asked = None;
@@ -536,6 +570,8 @@ impl Worker {
                 }
             }
             Message::Command(command) => self.command(command),
+            #[cfg(test)]
+            Message::Settled(asker) => self.settled.push(asker),
         }
     }
 

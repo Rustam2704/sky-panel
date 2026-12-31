@@ -527,6 +527,13 @@ fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
     fake.actions()
 }
 
+/// Wait until the model has no action in flight and has published what came of it: [`BtHandle::settled`]. Not while the test holds an
+/// action (`hold_power`, `hold_pair`).
+#[allow(dead_code)]
+fn settled(menu: &Menu) {
+    menu.settled().recv_timeout(LIMIT).expect("the model's actions did not end");
+}
+
 /// `device_rows`: connected, paired, discovered; by name without regard to case.
 #[test]
 fn devices_are_sorted_as_the_python_menu_sorts_them() {
@@ -810,6 +817,9 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
         prompt: None,
         agent: false,
         scan_until: Some(Instant::now() + SCAN_FOR),
+        // the scan that the `Done` below answers: this state is built by hand, with no `spawn` before it
+        in_flight: 1,
+        settled: Vec::new(),
     };
     worker.handle(Message::Visible(false));
     assert!(fake.actions().is_empty());
