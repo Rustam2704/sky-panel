@@ -438,6 +438,32 @@ fn a_restarted_server_does_not_change_who_answers_for_mute() {
     assert_eq!(done.recv_timeout(HANG_GUARD), Ok(true));
 }
 
+/// A server without a single device: there is no default one, the press is answered «not taken», and the connection stays.
+#[test]
+fn a_mute_key_pressed_on_a_server_without_devices_is_answered() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    st.pactl(&["unload-module", "module-null-sink"]);
+    // the stock configuration's own: it puts up a sink of its own while there is no other
+    st.pactl(&["unload-module", "module-always-sink"]);
+    Stack::wait_until("no devices", || ["sinks", "sources"].iter().all(|what| st.pactl_out(&["list", "short", what]).trim().is_empty()));
+    let (h, rx) = worker(st.owned_config());
+    // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
+    let h = std::mem::ManuallyDrop::new(h);
+    let first = expect(&rx, "first state", 10, |s| s.connection != 0);
+    let mute = h.mute();
+    answers_for_mute(&mute);
+    for kind in [Kind::Output, Kind::Microphone] {
+        assert_eq!(press(&mute, kind).recv_timeout(HANG_GUARD), Ok(true), "{kind:?}: no default device");
+    }
+    // the answers were the questions' own and not the end of the connection: the next state comes over the same one
+    st.load_sink();
+    expect(&rx, "a device", 10, |s| {
+        assert_eq!(s.connection, first.connection, "the connection was lost");
+        s.available
+    });
+}
+
 /// A server that hangs and does not die: the library gives the question up, the press is answered «not taken», and the connection
 /// stays. The test takes the library's reply timeout, about 30 s: nothing else makes the library fail one question.
 #[test]
