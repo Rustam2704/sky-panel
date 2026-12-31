@@ -192,9 +192,10 @@ pub trait Wire: Send {
     fn send(&mut self, seq: u16) -> std::io::Result<()>;
     /// The descriptor the worker waits on for replies and send stamps.
     fn fd(&self) -> BorrowedFd<'_>;
-    /// One queued event: `Ok(Some(..))`, `Ok(None)` when nothing (more) is queued. The send stamps of the requests are given before
-    /// the replies queued with them. Errors that mean "the network said no" (unreachable) are returned as `Err` with the kind of the
-    /// OS error; the worker ignores them like `ping` lines it did not parse.
+    /// One queued event: `Ok(Some(..))`, `Ok(None)` when nothing (more) is queued, or when the wire has read enough that is no event of
+    /// this exchange (its descriptor stays readable then). The send stamps of the requests are given before the replies queued with
+    /// them. Errors that mean "the network said no" (unreachable) are returned as `Err` with the kind of the OS error; the worker
+    /// ignores them like `ping` lines it did not parse.
     fn recv(&mut self) -> std::io::Result<Option<Heard>>;
     /// A descriptor that becomes readable when the wire's clock is set discontinuously (`date -s`, the panel's own date window, an
     /// NTP step); `None` for a clock nobody can set (the test doubles on a monotonic or scripted clock).
@@ -297,6 +298,23 @@ struct Datagram {
     stamp: Option<Nanos>,
     /// The id of a send stamp (`MSG_ERRQUEUE`).
     id: Option<u32>,
+    /// The host that sent it (of a reply; the error queue's address is not one).
+    from: Option<Ipv4Addr>,
+}
+
+/// The next queued echo reply of `target`: its number and its stamp. FACT (31.12, kernel 7.3.8, on loopback): the kernel gives a ping
+/// socket every echo reply that carries the socket's id, whatever host sent it; one of another host is read and dropped like a datagram
+/// that is not an echo reply. After [`WINDOW`] of those it is `None` with more queued: they must not hold the worker here.
+fn next_reply(target: Ipv4Addr, mut read: impl FnMut(&mut [u8]) -> std::io::Result<Option<Datagram>>) -> std::io::Result<Option<(u16, Option<Nanos>)>> {
+    let mut buf = [0u8; 256];
+    for _ in 0..WINDOW {
+        let Some(Datagram { len, stamp, from, .. }) = read(&mut buf)? else { break };
+        // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
+        if len >= 8 && buf[0] == 0 && from == Some(target) {
+            return Ok(Some((u16::from_be_bytes([buf[6], buf[7]]), stamp)));
+        }
+    }
+    Ok(None)
 }
 
 /// The kernel's stamp and send-stamp id in the control data of one `recvmsg`. A control message is read only when its length
@@ -368,8 +386,12 @@ impl IcmpWire {
     fn read(&self, buf: &mut [u8], control: &mut [u64], flags: libc::c_int) -> std::io::Result<Option<Datagram>> {
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         loop {
+            // SAFETY: an all-zero sockaddr_in is valid (family 0: no address)
+            let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             // SAFETY: an all-zero msghdr is valid; the pointers set below outlive the call
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&raw mut from).cast();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
             msg.msg_iov = &raw mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
@@ -386,7 +408,8 @@ impl IcmpWire {
             }
             // SAFETY: msg_control is `control` (u64-aligned), msg_controllen the length the kernel wrote into it
             let (stamp, id) = unsafe { control_stamps(&msg) };
-            return Ok(Some(Datagram { len: got as usize, stamp, id }));
+            let from = (from.sin_family == libc::AF_INET as libc::sa_family_t).then(|| Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr)));
+            return Ok(Some(Datagram { len: got as usize, stamp, id, from }));
         }
     }
 
@@ -427,7 +450,8 @@ impl Wire for IcmpWire {
     }
 
     fn send(&mut self, seq: u16) -> std::io::Result<()> {
-        // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern as ping's 56-byte default
+        // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern
+        // 56 bytes with the header, 8 less than `ping` sends by default (`-s`: 56 bytes of data, 64 with the header)
         let mut packet = [0u8; 8 + 48];
         packet[0] = 8;
         packet[6..8].copy_from_slice(&seq.to_be_bytes());
@@ -471,14 +495,8 @@ impl Wire for IcmpWire {
                 return Ok(Some(Heard::Sent { seq: id as u16, at }));
             }
         }
-        while let Some(Datagram { len: got, stamp, .. }) = self.read(&mut buf, &mut control, 0)? {
-            // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
-            if got >= 8 && buf[0] == 0 {
-                let at = stamp.unwrap_or_else(|| self.now());
-                return Ok(Some(Heard::Reply { seq: u16::from_be_bytes([buf[6], buf[7]]), at }));
-            }
-        }
-        Ok(None)
+        let reply = next_reply(*self.to.ip(), |buf| self.read(buf, &mut control, 0))?;
+        Ok(reply.map(|(seq, stamp)| Heard::Reply { seq, at: stamp.unwrap_or_else(|| self.now()) }))
     }
 
     fn clock_steps(&self) -> Option<BorrowedFd<'_>> {
@@ -520,20 +538,20 @@ pub fn printed_like_ping(ms: f64) -> f64 {
     (ms * scale).round() / scale
 }
 
-/// How many requests back a reply is still a sample, and how many events of the wire one wake reads at most.
+/// How many requests back a reply is still a sample, how many events of the wire one wake reads at most, and how many datagrams that
+/// are no event of the exchange the ICMP wire drops at one read.
 const WINDOW: u16 = 64;
 
 /// The sender/receiver loop of one target until `stop` becomes readable. `tick` becomes readable once per interval of `ping -i` (a
 /// periodic `timerfd` in the process, an `eventfd` the test writes): the loop keeps no clock of its own.
 ///
 /// At the start and on every tick: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next (one send
-/// per wake, whatever number of intervals passed, as the old deadline loop did). Every reply that arrives records `(now, rtt)`; a
+/// per wake, whatever number of intervals passed, as the old deadline loop did). The first reply to a request records `(now, rtt)`; a
 /// reply and a tick ready at the same wake: the reply is taken first. One wake reads at most [`WINDOW`] events: `poll` is
 /// level-triggered, so what is left wakes the loop again at once, together with `stop` and the tick, and replies that come faster than
-/// they are read hold up neither. `mono_now` is the clock of the samples (`now`); the round-trip
-/// time is the difference of the wire's stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the
-/// wire's clock just before the send where the kernel gave none), so neither depends on when this thread got the CPU. `alive` is
-/// cleared when the loop ends for any reason.
+/// they are read hold up neither. `mono_now` is the clock of the samples (`now`); the round-trip time is the difference of the wire's
+/// stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the wire's clock just before the send where
+/// the kernel gave none), so neither depends on when this thread got the CPU. `alive` is cleared when the loop ends for any reason.
 ///
 /// A step of the wire's clock ([`Wire::clock_steps`]) discards the send times of the requests in flight: their replies are neither
 /// samples nor losses (a send time on the old timeline minus a receive stamp on the new one would be a sample like -3600000 ms).
@@ -545,8 +563,8 @@ fn run<W: Wire>(wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples
 
 /// [`run`] whose first request has the number after `seq` (tests start it near the end of the numbers).
 fn run_after<W: Wire>(mut seq: u16, mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
-    // the send times of the requests not answered yet, of the last `WINDOW` at most: the reply that becomes a sample takes the entry away, a
-    // recorded loss leaves it (the late reply is still a sample)
+    // the send times of the requests not answered yet, of the last `WINDOW` at most: the reply that becomes a sample takes the entry
+    // away, a recorded loss leaves it (the late reply is still a sample)
     let mut sent: HashMap<u16, Nanos> = HashMap::new();
     // the request the next tick has to account for: `None` when nothing was sent yet, the last send failed, or its loss is recorded
     let mut unaccounted: Option<u16> = None;
@@ -1323,6 +1341,49 @@ mod tests {
             }
         }
         (before, heard, wire.now())
+    }
+
+    /// Send `seq` through the socket of `wire` to a host that is not its target.
+    fn send_elsewhere(wire: &mut IcmpWire, host: Ipv4Addr, seq: u16) {
+        let target = std::mem::replace(&mut wire.to, SocketAddrV4::new(host, 0));
+        wire.send(seq).expect("send elsewhere");
+        wire.to = target;
+    }
+
+    #[test]
+    fn a_reply_of_another_host_is_not_a_reply_of_the_target() {
+        let Ok(mut wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        send_elsewhere(&mut wire, other, 1);
+        let (_, heard, _) = exchange(&mut wire, 2);
+        let replies: Vec<u16> = heard.iter().filter_map(|h| if let Heard::Reply { seq, .. } = h { Some(*seq) } else { None }).collect();
+        assert_eq!(replies, [2], "the target answered request 2, the other host request 1: {heard:?}");
+        // the kernel does give the socket the other host's reply: it is the wire that drops it
+        send_elsewhere(&mut wire, other, 3);
+        let (mut buf, mut control, mut from) = ([0u8; 256], [0u64; 32], None);
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && from.is_none() {
+            let mut fds = [PollFd::new(&wire.fd, PollFlags::IN)];
+            poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })).expect("poll");
+            while wire.read(&mut buf, &mut control, libc::MSG_ERRQUEUE).expect("errqueue").is_some() {}
+            from = wire.read(&mut buf, &mut control, 0).expect("read").and_then(|d| d.from);
+        }
+        assert_eq!((from, buf[0], buf[7]), (Some(other), 0, 3), "an echo reply to request 3");
+    }
+
+    #[test]
+    fn a_flood_of_another_hosts_replies_ends_the_read() {
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        let mut reads = 0;
+        let got = next_reply(Ipv4Addr::LOCALHOST, |_| {
+            reads += 1;
+            // the end is there for a read without a bound: the flood itself has none
+            Ok((reads <= 1000).then_some(Datagram { len: 56, stamp: None, id: None, from: Some(other) }))
+        });
+        assert_eq!((got.expect("read"), reads), (None, i32::from(WINDOW)));
     }
 
     #[test]
