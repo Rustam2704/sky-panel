@@ -31,10 +31,12 @@ const LINE: f64 = 14.0;
 /// Consolas 10 pt (13.33 px) of the `.sky-menu` CSS; the window's default font is larger.
 const FACE_PX: f64 = 40.0 / 3.0;
 
-/// `_loading` / `_busy` of the original: the NTP read at start, a job running.
+/// `_loading` / `_busy` of the original: the NTP read at start, a job running. `Unknown` is not of the original: the read failed, so
+/// whether the time is set automatically is not known, and nothing that depends on it can be pressed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     Loading,
+    Unknown,
     Idle,
     Busy(Job),
 }
@@ -42,6 +44,7 @@ pub enum Phase {
 /// The window's state (`timemenu.py:309-391`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
+    /// the switch as drawn; it stands for the system's setting only once that was read (not in `Loading` and `Unknown`)
     pub ntp: bool,
     pub phase: Phase,
     /// the date entry's text
@@ -69,24 +72,23 @@ impl Model {
         self.phase == Phase::Idle && !self.ntp
     }
 
-    /// The NTP read (`_ntp_loaded`, :330-339) and the end of a job (`_finished`, :358-368); anything else is ignored.
+    /// The NTP read (`_ntp_loaded`, :330-339) and the end of a job (`_finished`, :358-368); anything else is ignored. A failed read
+    /// is not the answer "off", for which the original took it.
     pub fn on_event(&mut self, event: Event, strings: &Strings) {
         let loading = self.phase == Phase::Loading;
         let busy = matches!(self.phase, Phase::Busy(_));
         match event {
-            Event::Ntp(result) if loading => {
-                self.phase = Phase::Idle;
-                match result {
-                    Ok(on) => {
-                        self.ntp = on;
-                        self.status.clear();
-                    }
-                    Err(text) => {
-                        self.ntp = false;
-                        self.status = text;
-                    }
+            Event::Ntp(result) if loading => match result {
+                Ok(on) => {
+                    self.phase = Phase::Idle;
+                    self.ntp = on;
+                    self.status.clear();
                 }
-            }
+                Err(text) => {
+                    self.phase = Phase::Unknown;
+                    self.status = if text.is_empty() { strings.t("clock.command_failed").to_string() } else { text };
+                }
+            },
             Event::Finished(done) if busy => {
                 // a refused switch goes back (`_loading` keeps the roll-back from starting a command)
                 if !done.ok && matches!(done.job, Job::SetNtp(_)) {
@@ -380,10 +382,12 @@ mod tests {
         assert!(m.switch_enabled() && m.fields_enabled());
         let mut m = model();
         m.on_event(Event::Ntp(Err("Failed to connect to bus".into())), &s);
-        assert_eq!((m.phase.clone(), m.ntp, m.status.as_str()), (Phase::Idle, false, "Failed to connect to bus"));
+        assert_eq!((m.phase.clone(), m.status.as_str()), (Phase::Unknown, "Failed to connect to bus"));
+        assert!(!m.switch_enabled() && !m.fields_enabled());
         let mut m = model();
         m.on_event(Event::Ntp(Err(String::new())), &s);
-        assert_eq!((m.phase.clone(), m.status.as_str()), (Phase::Idle, ""));
+        assert_eq!((m.phase.clone(), m.status.as_str()), (Phase::Unknown, s.t("clock.command_failed")));
+        assert!(!m.switch_enabled() && !m.fields_enabled());
     }
 
     #[test]
@@ -501,7 +505,20 @@ mod tests {
         }
     }
 
+    /// `timedatectl` that ends with a failure and says nothing.
+    struct Silent;
+
+    impl Runner for Silent {
+        fn run(&self, _: &[String], _: Duration) -> Result<Output, String> {
+            Ok(Output { code: 1, stdout: String::new(), stderr: String::new() })
+        }
+    }
+
     fn fake_window(zone: Option<&str>) -> (DateTime, mpsc::Receiver<()>) {
+        window_with(Arc::new(Fake), zone)
+    }
+
+    fn window_with(runner: Arc<dyn Runner>, zone: Option<&str>) -> (DateTime, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         let wake: wl::Waker = Arc::new(move || {
@@ -509,7 +526,7 @@ mod tests {
                 let _ = t.send(());
             }
         });
-        (DateTime::new(Service::with(Arc::new(Fake), wake), en(), zone, "2026-11-18".into(), "22:44:44".into()), rx)
+        (DateTime::new(Service::with(runner, wake), en(), zone, "2026-11-18".into(), "22:44:44".into()), rx)
     }
 
     #[test]
@@ -570,6 +587,26 @@ mod tests {
         let (mut w, _rx) = fake_window(None);
         w.request_close();
         assert_eq!(w.exit_code(), Some(0));
+    }
+
+    /// Through the service and the drawn window: nothing but "Change…" takes a press while it is not known whether NTP is on.
+    #[test]
+    fn an_unanswered_ntp_question_is_not_shown_as_off() {
+        let mut ui = ui();
+        let mut pm = Pixmap::new(410, 274).expect("pm");
+        let (mut w, rx) = window_with(Arc::new(Silent), None);
+        rx.recv_timeout(Duration::from_secs(5)).expect("the NTP read wakes the window");
+        w.woken();
+        let mut gst = GuiState::default();
+        pass(&mut ui, &mut gst, &mut pm, &mut w, None, false);
+        assert_eq!(gst.order, [id_of("datetime.change")]);
+        assert_eq!(w.model.status, en().t("clock.command_failed"));
+        for (x, y) in [(367.0, 37.0), (205.0, 211.0)] {
+            for ev in [Ev::Move(x, y), Ev::Down(x, y), Ev::Up(x, y)] {
+                pass(&mut ui, &mut gst, &mut pm, &mut w, Some(ev), false);
+            }
+        }
+        assert_eq!(w.model.status, en().t("clock.command_failed"), "a press of the switch or of Apply starts nothing");
     }
 
     /// The two pictures of the old window, off-screen at scale 1 over black (the old screenshots' background).
