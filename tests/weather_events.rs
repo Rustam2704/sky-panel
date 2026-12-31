@@ -501,6 +501,124 @@ fn a_lock_let_go_without_a_close_is_noticed() {
     drop(holder);
 }
 
+/// What was done to one file, for the test and for the clock it gives the worker.
+struct Watched(std::os::fd::OwnedFd);
+
+impl Watched {
+    fn new(path: &std::path::Path, what: inotify::WatchFlags) -> Watched {
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).expect("inotify");
+        inotify::add_watch(&fd, path, what).expect("watch");
+        Watched(fd)
+    }
+
+    /// How many events of `kind` came since the last question. The kernel joins equal events that follow one another: to count, watch
+    /// something that comes between them too.
+    fn count(&self, kind: inotify::ReadFlags) -> usize {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut events = inotify::Reader::new(&self.0, &mut buf);
+        std::iter::from_fn(|| events.next().ok().map(|e| e.events())).filter(|e| e.contains(kind)).count()
+    }
+
+    /// Waits until something was done to the file; false: nothing was, up to the guard.
+    fn wait(&self) -> bool {
+        let guard = Timespec { tv_sec: HANG_GUARD as i64, tv_nsec: 0 };
+        poll(&mut [PollFd::new(&self.0, PollFlags::IN)], Some(&guard)) == Ok(1)
+    }
+}
+
+/// The lock as another fetcher holds it.
+fn hold_lock(paths: &Paths) -> std::fs::File {
+    let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    holder
+}
+
+/// `0o200`: the worker's look at the lock, which opens the file for reading, finds nobody, and its request, which opens it for writing, is
+/// refused. To the worker this is a fetcher that took the lock between the two, and no test has to be quick for it.
+fn lock_mode(lock: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(lock, std::fs::Permissions::from_mode(mode)).expect("mode");
+}
+
+/// Another fetcher took the lock between the worker's look and its request, and died without a result. The refused request asked nobody
+/// for anything: the next one is not held back by it. The clock stands still, so a request that waits for a minute to pass never comes.
+#[test]
+fn a_request_refused_for_the_lock_is_made_when_the_lock_is_let_go() {
+    let (_dir, paths) = sandbox("lock-refused");
+    let holder = hold_lock(&paths);
+    let requests = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_WRITE);
+    lock_mode(&paths.lock, 0o200);
+    let (refused, was_refused) = channel();
+    let (lock, t) = (paths.lock.clone(), weather::wall_now());
+    let now = move || {
+        // the worker asks for the time after a request too, before it begins to wait for the lock: from here on the file can be read
+        if requests.count(inotify::ReadFlags::CLOSE_WRITE) > 0 {
+            lock_mode(&lock, 0o600);
+            let _ = refused.send(());
+        }
+        t
+    };
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, rx) = start(&paths, &fake, Arc::new(now));
+    was_refused.recv_timeout(Duration::from_secs_f64(HANG_GUARD)).expect("a request was refused");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    drop(holder);
+    let got = wait_for(&rx, HANG_GUARD, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8));
+    assert!(got.is_some(), "no reading after the lock was let go, requests: {}", fake.calls.load(Ordering::SeqCst));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
+/// The lock is held and its file cannot be opened to wait for its end: a refused request is not repeated before the gap has passed, however
+/// often the worker turns. An answer to an asker is one turn, given before the turn's request: with the eighth answer seven turns are over,
+/// with all they did.
+#[test]
+fn a_refused_request_is_not_repeated_at_once_where_the_lock_cannot_be_waited_for() {
+    let (_dir, paths) = sandbox("lock-unreadable");
+    let holder = hold_lock(&paths);
+    let requests = Watched::new(&paths.lock, inotify::WatchFlags::OPEN | inotify::WatchFlags::CLOSE_WRITE);
+    lock_mode(&paths.lock, 0o200);
+    let t = weather::wall_now();
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, _rx) = start(&paths, &fake, Arc::new(move || t));
+    for _ in 0..8 {
+        let answer = weather::follow_zone(&paths).expect("a worker").recv_timeout(Duration::from_secs_f64(HANG_GUARD));
+        assert_eq!(answer, Ok(Followed::Off));
+    }
+    assert_eq!(requests.count(inotify::ReadFlags::OPEN), 1, "requests refused in a minute that did not pass");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.stop();
+    drop(holder);
+}
+
+/// The same lock: once the gap has passed the request is made again, by the worker's own deadline, for nothing else wakes it.
+#[test]
+fn a_refused_request_is_repeated_after_the_gap_where_the_lock_cannot_be_waited_for() {
+    let (_dir, paths) = sandbox("lock-unreadable-gap");
+    let holder = hold_lock(&paths);
+    let seen = Watched::new(&paths.lock, inotify::WatchFlags::CLOSE_WRITE);
+    let requests = Watched::new(&paths.lock, inotify::WatchFlags::OPEN | inotify::WatchFlags::CLOSE_WRITE);
+    lock_mode(&paths.lock, 0o200);
+    let (refused, t) = (std::sync::atomic::AtomicBool::new(false), weather::wall_now());
+    // the gap passes with the first refused request
+    let now = move || {
+        if seen.count(inotify::ReadFlags::CLOSE_WRITE) > 0 {
+            refused.store(true, Ordering::SeqCst);
+        }
+        if refused.load(Ordering::SeqCst) { t + weather::ATTEMPT_GAP_SECS } else { t }
+    };
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, _rx) = start(&paths, &fake, Arc::new(now));
+    let mut made = 0;
+    while made < 2 {
+        assert!(requests.wait(), "requests: {made}");
+        made += requests.count(inotify::ReadFlags::OPEN);
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.stop();
+    drop(holder);
+}
+
 #[test]
 fn the_dim_arrives_as_an_event_at_three_hours() {
     let (_dir, paths) = sandbox("dim");

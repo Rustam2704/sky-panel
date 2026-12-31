@@ -764,26 +764,29 @@ impl<'a> LockWait<'a> {
         held
     }
 
-    /// Send the waiter out, unless one is. It may outlive the worker (behind a fetcher that hangs), so it holds nothing of it but the
-    /// eventfd, and nobody joins it.
-    fn arm(&self) {
+    /// Send the waiter out, unless one is. True: a waiter is out, and its wake comes when the lock was let go, not before. False: the lock
+    /// file cannot be opened or the thread cannot be started, and nothing will tell of the lock's end. The waiter may outlive the worker
+    /// (behind a fetcher that hangs), so it holds nothing of it but the eventfd, and nobody joins it.
+    fn arm(&self) -> bool {
         if self.out.swap(true, Ordering::SeqCst) {
-            return;
+            return true;
         }
-        let (lock, wake, out) = (self.paths.lock.clone(), Arc::clone(self.wake), Arc::clone(&self.out));
-        let waiter = std::thread::Builder::new().name("weather-lock".into()).spawn(move || {
-            // a lock file that is gone is held by nobody the worker could find: it looks again as after a lock let go
-            if let Ok(file) = std::fs::File::open(&lock) {
+        let (wake, out) = (Arc::clone(self.wake), Arc::clone(&self.out));
+        // opened here and not by the waiter: one that found out itself that it has nothing to wait for could only wake the worker at once
+        let sent = std::fs::File::open(&self.paths.lock).and_then(|file| {
+            std::thread::Builder::new().name("weather-lock".into()).spawn(move || {
                 let _ = flock(&file, FlockOperation::LockShared);
-            }
-            // in this order: the look made after the wake finds neither the waiter's own lock (closed above) nor the mark
-            out.store(false, Ordering::SeqCst);
-            let _ = rustix::io::write(&*wake, &1u64.to_ne_bytes());
+                // in this order: the look made after the wake finds neither the waiter's own lock nor the mark
+                drop(file);
+                out.store(false, Ordering::SeqCst);
+                let _ = rustix::io::write(&*wake, &1u64.to_ne_bytes());
+            })
         });
-        if let Err(e) = waiter {
+        if let Err(e) = &sent {
             self.out.store(false, Ordering::SeqCst);
             crate::log::warn("weather-lock-wait-failed", &[("error", &e.to_string())]);
         }
+        sent.is_ok()
     }
 }
 
@@ -868,6 +871,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let other = LockWait::new(&paths, &door.wake);
     let mut last: Option<Snapshot> = None;
+    // the last request, or the last try that has to count as one: two of them keep the gap
     let mut last_attempt = f64::NEG_INFINITY;
     // the forecast `placed` was last told of: its place, its `fetched` stamp and whether following it is settled (not after a zone
     // that could not be set or a forecast that names none)
@@ -929,15 +933,19 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door
             } else if (0.0..ATTEMPT_GAP_SECS).contains(&(t - last_attempt)) {
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
             } else {
-                last_attempt = t;
                 let result = fetch_now(&paths, http.as_ref(), &*now, false);
                 let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
                 crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
                 if !matches!(result, Ok(Fetched::Busy)) {
+                    last_attempt = t;
                     continue;
                 }
-                // another fetch began between the look and the request
-                other.arm();
+                // Another fetch began between the look and the request, and nobody was asked for anything: when that fetch ends without a
+                // result, the request is made at once. Where nothing tells of its end, the gap is what keeps the tries apart.
+                if !other.arm() {
+                    last_attempt = t;
+                    due = Some(t + ATTEMPT_GAP_SECS);
+                }
             }
         } else {
             due = Some(state.fetch_due(t));
