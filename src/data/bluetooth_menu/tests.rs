@@ -381,6 +381,34 @@ fn an_older_subscription_does_not_give_the_newest_an_agent() {
     assert!(fake.actions().is_empty());
 }
 
+/// The agent of a subscription ends with it, also when that one is still the newest: its «registered», handled after its end, must not
+/// stay for the next opening, where a click would pair before the new subscription has its agent.
+#[test]
+fn the_newest_subscription_gives_no_agent_after_its_end() {
+    let (fake, menu) = open(fixture());
+    wait_for(&menu, |snapshot| !snapshot.devices.is_empty());
+    fake.end_subscription();
+    // the restart ends without a signal: no further one follows it while the menu stays open, and nothing is shown
+    let second = fake.take_subscription();
+    second.end.send(()).unwrap();
+    wait_for(&menu, |snapshot| snapshot.devices.is_empty());
+    second.events.send(BtEvent::Agent(true)).unwrap();
+    wait_events_handled(&second.events, &menu);
+    assert_eq!(fake.subscriptions(), 2);
+    menu.set_visible(false);
+    menu.set_visible(true);
+    // the fake's subscription says nothing unless the test sends it: the third one has no word about its agent here
+    fake.wait_subscriptions(3);
+    wait_for(&menu, |snapshot| !snapshot.devices.is_empty());
+    // a pairing that goes out all the same is held, so that a snapshot shows its busy device
+    let (_release, gate) = mpsc::channel();
+    *fake.hold_pair.lock().unwrap() = Some(gate);
+    menu.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    let refused = wait_for(&menu, |snapshot| !snapshot.busy.is_empty() || snapshot.status == BtStatus::AgentUnavailable);
+    assert_eq!(refused.status, BtStatus::AgentUnavailable, "the agent of an ended subscription answers for no pairing");
+    assert!(fake.actions().is_empty());
+}
+
 /// A question belongs to the pairing that was started, and that pairing goes on through the connection of an older subscription when the
 /// newest one is already there: it is shown, and the answer reaches it.
 #[test]
