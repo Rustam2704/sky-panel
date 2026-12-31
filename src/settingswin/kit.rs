@@ -1505,6 +1505,9 @@ mod tests {
         assert!(gst.scratch.is_some());
         let ptr_after = gst.scratch.as_ref().unwrap().data().as_ptr();
         assert_eq!(ptr_before, ptr_after, "scratch Pixmap buffer must be reused without reallocation");
+        // the kept picture stays in place also when the pass draws into a new one and drops it: what it holds tells which was drawn into
+        let kept = gst.scratch.as_ref().unwrap().pixel(25, 25).expect("a pixel of the region");
+        assert_eq!([kept.red(), kept.green(), kept.blue(), kept.alpha()], [0, 255, 0, 255], "the second pass did not draw into the kept picture");
     }
 
     // ---- partial repaint -----------------------------------------------------------------------------------------------------------
