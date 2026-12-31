@@ -49,7 +49,7 @@ pub enum MenuState {
     Typing,
 }
 
-enum Message {
+pub(super) enum Message {
     Command(WifiCommand),
     Menu(MenuState),
     Filter(String),
@@ -225,7 +225,7 @@ struct Recorded {
     while_open: bool,
 }
 
-struct Worker {
+pub(super) struct Worker {
     bus: Arc<dyn NmBus>,
     tx: mpsc::Sender<Message>,
     /// The serial executor of the actions that change NetworkManager's state.
@@ -287,7 +287,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<WifiSnapshot>>, wake: Box<dyn Fn() + Send>, activation_timeout: Duration) -> Worker {
+    pub(super) fn new(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<WifiSnapshot>>, wake: Box<dyn Fn() + Send>, activation_timeout: Duration) -> Worker {
         Worker {
             jobs: spawn_executor(Arc::clone(&bus), tx.clone()),
             bus,
@@ -415,7 +415,7 @@ impl Worker {
         self.next_scan = Instant::now();
     }
 
-    fn handle(&mut self, message: Message) {
+    pub(super) fn handle(&mut self, message: Message) {
         match message {
             Message::Menu(menu) => self.menu_now(menu),
             Message::Filter(filter) => self.filter = filter,
@@ -650,7 +650,10 @@ impl Worker {
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     self.pending.insert(key.clone());
                 }
-                let action = command_action(&command, &row, &self.raw);
+                // the worker's own record that this very network is being connected: the click's mark goes with the answer of the
+                // connect call, and the last read may be older than the activation
+                let connecting = self.attempts.get(&device).is_some_and(|a| a.key == key && !a.timed_out);
+                let action = command_action(&command, &row, &self.raw, connecting);
                 // whatever the device was doing for the previous command is no longer wanted: a disconnect starts no attempt of its own
                 self.attempts.remove(&device);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
@@ -1051,7 +1054,7 @@ impl Worker {
     }
 
     /// Ask NetworkManager for its picture and draw the conclusions a change allows.
-    fn read(&mut self) {
+    pub(super) fn read(&mut self) {
         self.changed = false;
         match self.bus.read() {
             Ok(data) => self.raw = data,
@@ -1194,8 +1197,8 @@ pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKe
 }
 
 /// `handler.cpp:207,293-371,479`: the exact objects of a row's action — the profile, the device and the access point, or the
-/// device; never a search by name.
-fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData) -> Result<NmAction, String> {
+/// device; never a search by name. `connecting`: the worker has an attempt under way for this row, whatever the row says.
+fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData, connecting: bool) -> Result<NmAction, String> {
     match command {
         WifiCommand::Activate { .. } => row
             .saved_connection_path
@@ -1217,7 +1220,7 @@ fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData) -> Result<
             Ok(NmAction::Rekey { connection: connection.clone(), device: row.device_path.clone(), psk: psk.clone() })
         }
         WifiCommand::Deactivate { .. } => {
-            if !row.is_active && row.state != WifiState::Connecting && row.state != WifiState::Deactivating {
+            if !connecting && !row.is_active && row.state != WifiState::Connecting && row.state != WifiState::Deactivating {
                 return Err("Network is not active".into());
             }
             Ok(NmAction::Disconnect { device: row.device_path.clone() })

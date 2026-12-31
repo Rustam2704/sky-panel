@@ -1927,6 +1927,39 @@ fn a_disconnect_while_connecting_is_not_a_failure_later() {
     assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
 }
 
+/// The next answer of a connect or disconnect call among the messages for a worker the test drives by hand.
+fn next_done(messages: &mpsc::Receiver<worker::Message>) -> worker::Message {
+    loop {
+        let message = messages.recv_timeout(Duration::from_secs(10)).expect("the call was never answered");
+        if matches!(message, worker::Message::Done { .. }) {
+            return message;
+        }
+    }
+}
+
+/// "Disconnect" handled right after the answer of the connect call, before NetworkManager is read again: the click's own mark is
+/// gone with the answer and the last read is older than the activation, but the network is being connected and the call is sent.
+/// The worker is driven by hand, so this order is the test's own.
+#[test]
+fn a_disconnect_between_the_connect_answer_and_the_next_read_is_sent() {
+    use worker::{Message, Worker};
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let (tx, messages) = mpsc::channel();
+    let mut worker = Worker::new(fake.clone(), tx, Arc::default(), Box::new(|| {}), Duration::from_secs(60));
+    worker.handle(Message::Menu(MenuState::Open));
+    worker.read();
+    let key = build_rows(&sae_beta(), "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Beta").unwrap().key;
+    worker.handle(Message::Command(WifiCommand::Activate { key: key.clone() }));
+    let connecting = next_done(&messages);
+    *fake.data.lock().unwrap() = beta_going(40);
+    worker.handle(connecting);
+    worker.handle(Message::Command(WifiCommand::Deactivate { key }));
+    let Message::Done { result, .. } = next_done(&messages) else { unreachable!() };
+    assert_eq!(result, Ok("/A/new".into()), "the answer of the disconnect; the calls sent: {:?}", fake.actions());
+    let sent = fake.actions();
+    assert!(matches!(&sent[1..], [NmAction::Disconnect { device }] if device == "/D/1"), "{sent:?}");
+}
+
 /// The same for the radio turned off while a network is connecting.
 #[test]
 fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {
