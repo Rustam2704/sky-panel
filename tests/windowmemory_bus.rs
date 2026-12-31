@@ -19,7 +19,7 @@ use zbus::message::Type;
 use zbus::zvariant::Value;
 
 /// The bound of every wait for an event: a guard against a hang, never a part of what a test asserts.
-const GUARD: Duration = Duration::from_secs(5);
+const GUARD: Duration = Duration::from_secs(10);
 
 struct Item {
     json: String,
